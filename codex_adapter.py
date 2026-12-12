@@ -1,3 +1,9 @@
+"""Run tasks with codex exec in the configured workspace.
+
+Apply sandbox restrictions, the network allowlist, and credential isolation.
+Manage timeouts and temporary files, read structured output, redact failure
+diagnostics, and extract command evidence from JSONL when requested."""
+
 import json
 import os
 import re

@@ -1,3 +1,10 @@
+"""Verify saved task evidence and format the Level 2 summary for Slack.
+
+Check event and case IDs, execution status, artifacts, command evidence,
+and workspace changes. A confirmed mismatch takes precedence over missing
+evidence, which otherwise yields INCONCLUSIVE. Unversioned records retain
+support for legacy command formats."""
+
 import json
 import re
 import shlex

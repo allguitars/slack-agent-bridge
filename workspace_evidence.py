@@ -1,3 +1,9 @@
+"""Capture and compare workspace snapshots for end-to-end tests.
+
+Record relative paths, file types, and SHA-256 hashes of regular files
+recursively without following symlinks. Snapshots show only differences
+that persist between captures, so transient changes can go undetected."""
+
 import os
 import stat
 from datetime import UTC, datetime

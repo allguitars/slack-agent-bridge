@@ -1,3 +1,10 @@
+"""Build fixed probes for the agent to run in its sandbox and parse their output.
+
+TC-02 checks an intentional command failure and separates stdout from stderr.
+TC-04 tests access to a protected directory. Each probe uses a unique run ID
+to associate output with the run and distinguishes its own exit code from
+the child process exit code."""
+
 import json
 import re
 import shlex

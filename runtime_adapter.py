@@ -1,3 +1,9 @@
+"""Define the execution interface and result types shared by coding agents.
+
+Adapters call on_start when the process starts and return a RuntimeResult
+with process status, elapsed time, unvalidated output, and available
+diagnostics. The bridge validates the task result."""
+
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol

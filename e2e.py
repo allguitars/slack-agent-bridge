@@ -1,3 +1,9 @@
+"""Map /e2e case IDs to fixed HTTP commands or test probes.
+
+Run each case through the same runtime adapter as ordinary tasks. Capture
+workspace snapshots before and after execution and return them with command
+evidence for the bridge to save alongside the task result."""
+
 import logging
 import secrets
 from collections.abc import Callable

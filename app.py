@@ -1,3 +1,10 @@
+"""Handle Slack mentions over Socket Mode and manage the task lifecycle.
+
+Check the workspace, channel, and sender, deduplicate events with SQLite,
+and run one task at a time. Route ordinary tasks to the runtime adapter
+and test cases through e2e. Validate and save results by event ID, then
+report the final status in the original Slack thread."""
+
 import json
 import logging
 import os
