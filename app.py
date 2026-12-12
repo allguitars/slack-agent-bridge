@@ -57,15 +57,16 @@ def validate_task_result(task: object) -> TaskResult:
     except ValidationError as error:
         field = ".".join(str(part) for part in error.absolute_path) or "root"
         raise ValueError(f"結構化結果不符合 JSON Schema（{field}）。") from None
-    if not task["summary"].strip() or any(not Path(path).is_absolute() for path in task["artifacts"]):
+    validated = cast(TaskResult, task)
+    if not validated["summary"].strip() or any(not Path(path).is_absolute() for path in validated["artifacts"]):
         raise ValueError("結構化結果需要非空摘要與絕對 Artifact 路徑。")
-    error = task["error"]
-    if task["task_status"] == "completed":
+    error = validated["error"]
+    if validated["task_status"] == "completed":
         if error is not None:
             raise ValueError("completed 狀態的 error 必須為 null。")
     elif error is None or not error["message"].strip():
         raise ValueError("failed 與 blocked 狀態必須提供錯誤訊息。")
-    return cast(TaskResult, task)
+    return validated
 
 
 def validate_execution(runtime_result: RuntimeResult) -> ExecutionResult:
