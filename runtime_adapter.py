@@ -25,6 +25,7 @@ class EventDiagnostics:
     command_items_seen: int = 0
     truncated: bool = False
     events: list[dict[str, object]] = field(default_factory=list)
+    command_pair: str | None = None
 
 
 @dataclass(frozen=True)

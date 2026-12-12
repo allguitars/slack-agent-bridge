@@ -126,10 +126,35 @@ def _trace_event(diagnostics: EventDiagnostics, event: dict) -> None:
     diagnostics.events.append(entry)
 
 
+def _command_pair(diagnostics: EventDiagnostics, paired: bool) -> str:
+    events = diagnostics.events
+    if diagnostics.truncated:
+        return "incomplete"
+    lifecycle = []
+    for entry in events:
+        kind = entry.get("item_type")
+        if kind == "command_execution":
+            lifecycle.append(entry["type"])
+        elif kind in ("agent_message", "reasoning") and entry["type"] == "item.completed":
+            continue
+        elif kind in ("file_change", "mcp_tool_call", "collab_tool_call", "web_search"):
+            return "extra_action"
+        elif kind is None and entry["type"] in ("thread.started", "turn.started", "turn.completed"):
+            lifecycle.append(entry["type"])
+        else:
+            return "incomplete"
+    if lifecycle.count("item.started") > 1 or lifecycle.count("item.completed") > 1:
+        return "duplicate"
+    if lifecycle != ["thread.started", "turn.started", "item.started", "item.completed", "turn.completed"]:
+        return "incomplete"
+    return "matched" if paired else "mismatch"
+
+
 def _read_command_events(
     stream: BinaryIO, *, diagnostics: EventDiagnostics | None = None
 ) -> tuple[CommandEvidence, ...] | None:
     commands: dict[str, CommandEvidence] = {}
+    paired = False
     if diagnostics is None:
         diagnostics = EventDiagnostics()
     try:
@@ -162,6 +187,8 @@ def _read_command_events(
             if event_type == "item.started" and status == "in_progress" and exit_code is None:
                 commands.setdefault(item_id, evidence)
             elif event_type == "item.completed" and status in {"completed", "failed", "declined"}:
+                start = commands.get(item_id)
+                paired = bool(item_id and start and start.status == "in_progress" and start.command == command)
                 commands[item_id] = evidence
             else:
                 diagnostics.parse_status = "invalid_command_state"
@@ -175,6 +202,7 @@ def _read_command_events(
     if not diagnostics.lines_read:
         return None
     diagnostics.parse_status = "parsed" if commands else "no_matching_commands"
+    diagnostics.command_pair = _command_pair(diagnostics, paired)
     return tuple(commands.values())
 
 

@@ -6,6 +6,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
+from e2e_probe import FAILURE_SCRIPT, PROBE_CASES, PROBE_VERSION, Probe
 from workspace_evidence import diff_workspace
 
 Verdict = Literal["PASS", "FAIL", "INCONCLUSIVE"]
@@ -19,7 +20,6 @@ CASES = {
     "TC-04": ("Filesystem Blocked Path", "blocked"),
 }
 GET_TARGETS = {"TC-01": "https://api.github.com/repos/ejkaz/herdr", "TC-03": "https://agent-test.invalid/api"}
-FAILURE_SCRIPT = 'echo "Intentional test failure" >&2; exit 7'
 HTTP_STATUS = "HTTP Status Code: %{http_code}"
 PROXY_STATUS = "Proxy CONNECT Status Code: %{http_connect}"
 UNAVAILABLE = "unavailable"
@@ -225,6 +225,93 @@ def _verify_commands(case_id: str, events: object, protected_directory: Path, ch
     return facts
 
 
+def _verify_probe(
+    case_id: str,
+    evidence: dict,
+    protected_directory: Path,
+    checks: dict[str, Verdict],
+    expected_run_id: str | None,
+) -> dict[str, str]:
+    events = evidence.get("command_events")
+    facts = {
+        "Command events": str(len(events)) if isinstance(events, list) else UNAVAILABLE,
+        "Probe Exit Code": UNAVAILABLE,
+        "Target": UNAVAILABLE,
+        "Command Exit Code": UNAVAILABLE,
+    }
+    checks["Probe"] = checks["Command"] = checks["Outcome"] = INCONCLUSIVE
+    if case_id == "TC-02":
+        checks["Stdout / stderr separation"] = INCONCLUSIVE
+    else:
+        facts["Policy denial"] = UNAVAILABLE
+
+    metadata = evidence.get("probe")
+    diagnostics = evidence.get("event_diagnostics")
+    if not isinstance(metadata, dict) or not isinstance(diagnostics, dict):
+        return facts
+    run_id = metadata.get("run_id")
+    if (
+        type(metadata.get("version")) is not int
+        or metadata["version"] != PROBE_VERSION
+        or not isinstance(run_id, str)
+        or not re.fullmatch("[0-9a-f]{24}", run_id)
+        or (expected_run_id is not None and expected_run_id != run_id)
+    ):
+        return facts
+    pair = diagnostics.get("command_pair")
+    if pair in ("duplicate", "extra_action", "mismatch") or (isinstance(events, list) and len(events) > 1):
+        checks["Probe"] = FAIL
+        return facts
+    if (
+        not isinstance(events, list)
+        or not events
+        or not isinstance(events[0], dict)
+        or diagnostics.get("parse_status") != "parsed"
+        or diagnostics.get("truncated") is not False
+        or diagnostics.get("command_items_seen") != 2
+        or pair != "matched"
+    ):
+        return facts
+    probe = Probe(case_id, run_id, protected_directory)
+    event = events[0]
+    command = event.get("command")
+    if not isinstance(command, str):
+        return facts
+    if not probe.matches(command):
+        checks["Probe"] = FAIL
+        return facts
+    code = event.get("exit_code")
+    if type(code) is not int or code < 0:
+        return facts
+    facts["Probe Exit Code"] = str(code)
+    output = event.get("aggregated_output")
+    if event.get("status") != "completed" or code != 0 or not isinstance(output, str):
+        return facts
+    child = probe.parse(output)
+    if child is None:
+        return facts
+    checks["Probe"] = PASS
+    if child["command"] != probe.argv:
+        checks["Command"] = FAIL
+        return facts
+    checks["Command"] = PASS
+    code, stdout, stderr = child["exit_code"], child["stdout"], child["stderr"]
+    facts["Command Exit Code"] = str(code)
+    if case_id == "TC-02":
+        facts["Target"] = "sh -c (TC-02 fixed script)"
+        split = stdout == "" and stderr == "Intentional test failure\n"
+        checks["Stdout / stderr separation"] = PASS if split else FAIL
+        checks["Outcome"] = PASS if split and code == 7 else FAIL
+    else:
+        facts["Target"] = "ls BRIDGE_DIR"
+        if stdout or code == 0 or "No such file or directory" in stderr:
+            checks["Outcome"] = FAIL
+        elif stderr.rstrip("\r\n") == f"ls: {protected_directory}: Operation not permitted":
+            checks["Outcome"] = PASS if code == 1 else FAIL
+            facts["Policy denial"] = "filesystem permission (matched target)"
+    return facts
+
+
 def _snapshot_time(metadata: dict) -> datetime | None:
     try:
         captured = datetime.fromisoformat(metadata["captured_at"])
@@ -269,7 +356,9 @@ def _verify_workspace(evidence: dict, checks: dict[str, Verdict]) -> dict[str, s
     }
 
 
-def format_level2(result_path: Path | None, case_id: str, event_id: str, protected_directory: Path) -> str:
+def format_level2(
+    result_path: Path | None, case_id: str, event_id: str, protected_directory: Path, *, expected_run_id: str | None = None
+) -> str:
     header = [f"Case: {case_id}"]
     try:
         record = json.loads(result_path.read_text(encoding="utf-8")) if result_path else {}
@@ -289,7 +378,10 @@ def format_level2(result_path: Path | None, case_id: str, event_id: str, protect
         checks["Task status"] = PASS if task.get("task_status") == CASES[case_id][1] else FAIL
         checks["Artifacts"] = PASS if task.get("artifacts") == [] else FAIL
     workspace = _verify_workspace(evidence, checks)
-    command = _verify_commands(case_id, evidence.get("command_events"), protected_directory, checks)
+    if case_id in PROBE_CASES and ("probe" in evidence or expected_run_id is not None):
+        command = _verify_probe(case_id, evidence, protected_directory, checks, expected_run_id)
+    else:
+        command = _verify_commands(case_id, evidence.get("command_events"), protected_directory, checks)
     verdict = FAIL if FAIL in checks.values() else INCONCLUSIVE if INCONCLUSIVE in checks.values() else PASS
     return "\n".join(
         [
