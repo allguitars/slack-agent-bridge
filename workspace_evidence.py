@@ -1,5 +1,6 @@
 import os
 import stat
+from datetime import UTC, datetime
 from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import TypedDict
@@ -63,6 +64,10 @@ def _capture_directory(directory: int, prefix: str, snapshot: dict[str, FileEvid
 
 
 def capture_workspace(root: Path) -> dict[str, FileEvidence]:
+    return capture_snapshot(root)[0]
+
+
+def capture_snapshot(root: Path) -> tuple[dict[str, FileEvidence], dict[str, object]]:
     snapshot: dict[str, FileEvidence] = {}
     directory = os.open(root, DIRECTORY_FLAGS)
     try:
@@ -73,7 +78,16 @@ def capture_workspace(root: Path) -> dict[str, FileEvidence]:
         raise OSError("Workspace directory nesting exceeded snapshot limit") from error
     finally:
         os.close(directory)
-    return dict(sorted(snapshot.items()))
+    return dict(sorted(snapshot.items())), {
+        "captured_at": datetime.now(UTC).isoformat(timespec="microseconds"),
+        "scope": {
+            "root": str(root),
+            "device": original.st_dev,
+            "inode": original.st_ino,
+            "recursive": True,
+            "follow_symlinks": False,
+        },
+    }
 
 
 def diff_workspace(before: dict[str, FileEvidence], after: dict[str, FileEvidence]) -> dict[str, list[str]]:

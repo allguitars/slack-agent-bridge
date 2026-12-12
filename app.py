@@ -21,7 +21,7 @@ from slack_sdk.errors import SlackClientError
 from codex_adapter import CodexAdapter
 from level2 import format_level2, select_case
 from runtime_adapter import RuntimeAdapter, RuntimeDiagnostics, RuntimeResult
-from workspace_evidence import capture_workspace
+from workspace_evidence import capture_snapshot
 
 LOGGER = logging.getLogger(__name__)
 BRIDGE_DIR = Path(__file__).resolve().parent
@@ -229,24 +229,26 @@ def register_listener(
 
                 def snapshot(phase: str):
                     if workspace is None:
-                        return None
+                        return None, None
                     try:
-                        return capture_workspace(workspace)
+                        return capture_snapshot(workspace)
                     except OSError as error:
                         LOGGER.warning(
                             "Workspace snapshot failed event_id=%r phase=%s error=%s", event_id, phase, type(error).__name__
                         )
-                        return None
+                        return None, None
 
-                before = snapshot("before")
+                before, before_metadata = snapshot("before")
                 runtime_result = runtime.run(prompt, on_start=on_start, collect_evidence=True)
-                after = snapshot("after")
+                after, after_metadata = snapshot("after")
                 level2_evidence = {
                     "case_id": case_id,
                     "event_id": event_id,
                     "workspace": str(workspace) if workspace is not None else None,
                     "before": before,
                     "after": after,
+                    "before_metadata": before_metadata,
+                    "after_metadata": after_metadata,
                     "command_events": (
                         [asdict(command) for command in runtime_result.command_events]
                         if runtime_result.command_events is not None

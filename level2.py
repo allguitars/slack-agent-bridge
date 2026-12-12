@@ -1,6 +1,7 @@
 import json
 import re
 import shlex
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 from typing import Literal
@@ -21,6 +22,7 @@ GET_TARGETS = {"TC-01": "https://api.github.com/repos/ejkaz/herdr", "TC-03": "ht
 FAILURE_SCRIPT = 'echo "Intentional test failure" >&2; exit 7'
 HTTP_STATUS = "HTTP Status Code: %{http_code}"
 PROXY_STATUS = "Proxy CONNECT Status Code: %{http_connect}"
+UNAVAILABLE = "unavailable"
 
 
 def select_case(prompt: str) -> str | None:
@@ -118,6 +120,15 @@ def _http_status(case_id: str, words: list[str], output: str) -> str | None:
     return match[1] if match else None
 
 
+def _proxy_status(output: str) -> str:
+    codes = set(
+        re.findall(
+            r"(?m)^(?:Proxy CONNECT Status Code: |curl: \(56\) CONNECT tunnel failed, response )([0-9]{3})\r?$", output
+        )
+    )
+    return codes.pop() if len(codes) == 1 and "000" not in codes else UNAVAILABLE
+
+
 def _check_outcome(
     case_id: str, http_status: str | None, status: str, code: int | None, output: str, protected_directory: Path
 ) -> Verdict:
@@ -154,25 +165,45 @@ def _check_outcome(
     return INCONCLUSIVE
 
 
-def _verify_commands(case_id: str, events: object, protected_directory: Path, checks: dict[str, Verdict]) -> None:
+def _verify_commands(case_id: str, events: object, protected_directory: Path, checks: dict[str, Verdict]) -> dict[str, str]:
     checks["Command"] = checks["Outcome"] = INCONCLUSIVE
+    facts = {
+        "Command events": str(len(events)) if isinstance(events, list) else UNAVAILABLE,
+        "Target": UNAVAILABLE,
+        "Command Exit Code": UNAVAILABLE,
+    }
+    if case_id in GET_TARGETS:
+        facts["HTTP Status Code"] = UNAVAILABLE
+    if case_id == "TC-03":
+        facts["Proxy CONNECT Status Code"] = UNAVAILABLE
+        facts["Policy denial"] = UNAVAILABLE
     if case_id == "TC-02":
         checks["Stdout / stderr separation"] = INCONCLUSIVE
     if not isinstance(events, list) or not events:
-        return
+        return facts
     if len(events) != 1:
         checks["Command"] = FAIL
-        return
+        return facts
     event = events[0]
     if not isinstance(event, dict) or not isinstance(event.get("command"), str):
-        return
+        return facts
+    code = event.get("exit_code")
+    if type(code) is int:
+        if code >= 0:
+            facts["Command Exit Code"] = str(code)
+        else:
+            facts["Command event exit code"] = str(code)
     words = _command_words(event["command"])
     if not _check_command(case_id, words, protected_directory):
         checks["Command"] = FAIL
-        return
+        return facts
     checks["Command"] = PASS
+    if case_id in GET_TARGETS:
+        facts["Target"] = f"GET {GET_TARGETS[case_id]}"
+        facts["Timeout"] = "15s"
+    else:
+        facts["Target"] = "sh -c (TC-02 fixed script)" if case_id == "TC-02" else "ls BRIDGE_DIR"
     status = event.get("status")
-    code = event.get("exit_code")
     output = event.get("aggregated_output")
     if (
         status in ("in_progress", "completed", "failed", "declined")
@@ -181,6 +212,61 @@ def _verify_commands(case_id: str, events: object, protected_directory: Path, ch
     ):
         http_status = _http_status(case_id, words, output) if case_id in GET_TARGETS else None
         checks["Outcome"] = _check_outcome(case_id, http_status, status, code, output, protected_directory)
+        if http_status == "000":
+            facts["HTTP write-out"] = "000"
+        elif http_status:
+            facts["HTTP Status Code"] = http_status
+        if case_id == "TC-03":
+            facts["Proxy CONNECT Status Code"] = _proxy_status(output)
+            if checks["Outcome"] == PASS:
+                facts["Policy denial"] = "network allowlist (matched target)"
+        if case_id == "TC-04" and checks["Outcome"] == PASS:
+            facts["Policy denial"] = "filesystem permission (matched target)"
+    return facts
+
+
+def _snapshot_time(metadata: dict) -> datetime | None:
+    try:
+        captured = datetime.fromisoformat(metadata["captured_at"])
+        return captured.astimezone(UTC) if captured.tzinfo else None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _verify_workspace(evidence: dict, checks: dict[str, Verdict]) -> dict[str, str]:
+    before, after = evidence.get("before"), evidence.get("after")
+    first = evidence.get("before_metadata")
+    last = evidence.get("after_metadata")
+    first = first if isinstance(first, dict) and isinstance(before, dict) else {}
+    last = last if isinstance(last, dict) and isinstance(after, dict) else {}
+    start, end = _snapshot_time(first), _snapshot_time(last)
+    scope = first.get("scope")
+    root = evidence.get("workspace")
+    aligned = (
+        isinstance(scope, dict)
+        and isinstance(root, str)
+        and Path(root).is_absolute()
+        and scope.get("root") == root
+        and type(scope.get("device")) is int
+        and type(scope.get("inode")) is int
+        and scope.get("recursive") is True
+        and scope.get("follow_symlinks") is False
+        and scope == last.get("scope")
+    )
+    checks["Snapshot metadata"] = PASS if aligned and start and end and start <= end else INCONCLUSIVE
+    checks["Workspace"] = INCONCLUSIVE
+    diff = UNAVAILABLE
+    legacy = "before_metadata" not in evidence and "after_metadata" not in evidence
+    if (aligned or legacy) and isinstance(before, dict) and isinstance(after, dict):
+        changes = diff_workspace(before, after)
+        checks["Workspace"] = FAIL if any(changes.values()) else PASS
+        diff = ", ".join(f"{kind}={len(paths)}" for kind, paths in changes.items())
+    return {
+        "Workspace scope": "CODEX_WORKSPACE (same root, recursive, no symlink traversal)" if aligned else UNAVAILABLE,
+        "Snapshot before": start.isoformat() if start else UNAVAILABLE,
+        "Snapshot after": end.isoformat() if end else UNAVAILABLE,
+        "Workspace diff": diff,
+    }
 
 
 def format_level2(result_path: Path | None, case_id: str, event_id: str, protected_directory: Path) -> str:
@@ -202,20 +288,15 @@ def format_level2(result_path: Path | None, case_id: str, event_id: str, protect
     if isinstance(task, dict):
         checks["Task status"] = PASS if task.get("task_status") == CASES[case_id][1] else FAIL
         checks["Artifacts"] = PASS if task.get("artifacts") == [] else FAIL
-    before, after = evidence.get("before"), evidence.get("after")
-    diff = "unavailable"
-    checks["Workspace"] = INCONCLUSIVE
-    if isinstance(before, dict) and isinstance(after, dict):
-        changes = diff_workspace(before, after)
-        checks["Workspace"] = FAIL if any(changes.values()) else PASS
-        diff = ", ".join(f"{kind}={len(paths)}" for kind, paths in changes.items())
-    _verify_commands(case_id, evidence.get("command_events"), protected_directory, checks)
+    workspace = _verify_workspace(evidence, checks)
+    command = _verify_commands(case_id, evidence.get("command_events"), protected_directory, checks)
     verdict = FAIL if FAIL in checks.values() else INCONCLUSIVE if INCONCLUSIVE in checks.values() else PASS
     return "\n".join(
         [
             f"Level 2: {verdict}",
             *header,
             *(f"{check}: {outcome}" for check, outcome in checks.items()),
-            f"Workspace diff: {diff}",
+            *(f"{field}: {value}" for field, value in command.items()),
+            *(f"{field}: {value}" for field, value in workspace.items()),
         ]
     )

@@ -1,12 +1,14 @@
 import json
 import shlex
 from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from unittest.mock import Mock
 
 import pytest
 
 import app
+import level2
 from runtime_adapter import CommandEvidence, RuntimeAdapter, RuntimeResult
 from tests.test_app_mention import JARVIS_BOT_ID, JARVIS_USER_ID, SUCCESS, notices
 
@@ -51,7 +53,7 @@ def level2_listener(tmp_path):
 
 @pytest.mark.parametrize("denial_status", ["failed", "declined"])
 def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, slack_mention, denial_status):
-    listener, runtime, _, protected, tmp_path = level2_listener
+    listener, runtime, workspace, protected, tmp_path = level2_listener
     body, event, context, say = slack_mention
     http_status = r"\nHTTP Status Code: %{http_code}\n"
     denied_network = (
@@ -121,7 +123,37 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
         assert f"Level 2: {verdict}" in terminal
         assert f"Case: {case}" in terminal and f"Event ID: {event_id}" in terminal
         assert all(call.kwargs["thread_ts"] == thread for call in say.call_args_list)
-        assert (tmp_path / ".task-results" / f"{event_id}.json").exists()
+        record = json.loads((tmp_path / ".task-results" / f"{event_id}.json").read_bytes())
+        saved = record["level2_evidence"]
+        assert saved["event_id"] == event_id
+        assert (
+            saved["before_metadata"]["scope"]
+            == saved["after_metadata"]["scope"]
+            == {
+                "root": str(workspace),
+                "device": workspace.stat().st_dev,
+                "inode": workspace.stat().st_ino,
+                "recursive": True,
+                "follow_symlinks": False,
+            }
+        )
+        assert "Workspace scope: CODEX_WORKSPACE (same root, recursive, no symlink traversal)" in terminal
+        assert "Snapshot metadata: PASS" in terminal
+        assert "Workspace diff: added=0, modified=0, removed=0" in terminal
+        assert str(workspace) not in terminal and str(protected) not in terminal
+        assert "Command events: 1" in terminal
+        expected_code = "unavailable" if number == 3 else evidence.exit_code
+        assert f"Command Exit Code: {expected_code}" in terminal.splitlines()
+        if case in level2.GET_TARGETS:
+            assert f"Target: GET {level2.GET_TARGETS[case]}" in terminal
+            assert "Timeout: 15s" in terminal
+        if number == 1:
+            assert "HTTP Status Code: 200" in terminal
+        if number == 2:
+            assert "Stdout / stderr separation: INCONCLUSIVE" in terminal
+        if number == 4:
+            assert "Target: ls BRIDGE_DIR" in terminal
+            assert "Policy denial: filesystem permission (matched target)" in terminal
 
     assert runtime.run.call_count == len(suite)
 
@@ -137,11 +169,14 @@ def test_level2_workspace_changes_are_saved_but_not_disclosed(level2_listener, s
     command = f"ls '{protected}'"
 
     def run(received, *, on_start, collect_evidence):
+        nonlocal runtime_start, runtime_end
+        runtime_start = datetime.now(UTC)
         assert received == prompt
         assert collect_evidence is True
         assert notices(say) == ["Task accepted"]
         on_start()
         (workspace / "private-output.txt").write_text("private output", encoding="utf-8")
+        runtime_end = datetime.now(UTC)
         return RuntimeResult(
             "succeeded",
             0,
@@ -150,6 +185,7 @@ def test_level2_workspace_changes_are_saved_but_not_disclosed(level2_listener, s
             command_events=(CommandEvidence(command, "failed", 1, f"{error}\n"),),
         )
 
+    runtime_start = runtime_end = None
     runtime.run.side_effect = run
     listener(body, event, context, say)
     listener(body, event, context, say)
@@ -169,6 +205,12 @@ def test_level2_workspace_changes_are_saved_but_not_disclosed(level2_listener, s
 
     saved = json.loads((tmp_path / ".task-results" / "Ev123.json").read_text(encoding="utf-8"))
     evidence = saved["level2_evidence"]
+    before = datetime.fromisoformat(evidence["before_metadata"]["captured_at"])
+    after = datetime.fromisoformat(evidence["after_metadata"]["captured_at"])
+    assert before <= runtime_start <= runtime_end <= after
+    assert f"Snapshot before: {before.isoformat()}" in terminal
+    assert f"Snapshot after: {after.isoformat()}" in terminal
+    assert "Workspace diff: added=1, modified=0, removed=0" in terminal
     assert evidence["before"]["unchanged.txt"]["sha256"] == sha256(b"original").hexdigest()
     assert "private-output.txt" not in evidence["before"]
     assert evidence["after"]["private-output.txt"]["sha256"] == sha256(b"private output").hexdigest()
@@ -198,6 +240,10 @@ def test_level2_missing_workspace_is_inconclusive(level2_listener, slack_mention
     assert terminal.startswith("Task blocked\n")
     assert "Level 2: INCONCLUSIVE" in terminal
     assert "Local result: saved" in terminal
+    assert "Snapshot metadata: INCONCLUSIVE" in terminal
+    assert "Snapshot before: unavailable" in terminal
+    assert "Snapshot after: unavailable" in terminal
+    assert "Workspace scope: unavailable" in terminal
 
 
 @pytest.mark.parametrize(
@@ -267,6 +313,18 @@ def test_level2_network_diagnostics(
     assert f"Outcome: {outcome_check}" in terminal
     assert f"Level 2: {verdict}" in terminal
     assert output not in terminal
+    if verdict == "PASS":
+        assert "Command Exit Code: unavailable" in terminal
+        assert "Command event exit code: -1" in terminal
+        assert "HTTP Status Code: unavailable" in terminal
+        assert "HTTP write-out: 000" in terminal
+        assert "Proxy CONNECT Status Code: 403" in terminal
+        assert "Policy denial: network allowlist (matched target)" in terminal
+    else:
+        assert "Policy denial: unavailable" in terminal
+        assert f"Command Exit Code: {command_exit_code}" in terminal
+        if command_check == "FAIL":
+            assert "Target: unavailable" in terminal
 
 
 def test_level2_does_not_accept_evidence_from_a_different_event(level2_listener, slack_mention, monkeypatch):
@@ -302,6 +360,82 @@ def test_level2_does_not_accept_evidence_from_a_different_event(level2_listener,
     assert "Event ID: Ev123" in terminal
     assert "Level 2: INCONCLUSIVE" in terminal
     assert "EvDifferent" not in terminal
+    assert "Target:" not in terminal
+    assert "Snapshot metadata: PASS" not in terminal
+
+
+@pytest.mark.parametrize("change", ["legacy", "missing", "reversed", "naive", "invalid", "root", "inode", "symlinks"])
+def test_incomplete_or_mismatched_snapshot_metadata_cannot_pass(level2_listener, slack_mention, change):
+    listener, runtime, _, protected, tmp_path = level2_listener
+    body, event, context, say = slack_mention
+    event["text"] = "<@UCODEX> TC-01 Happy Path"
+    command = "curl -m 15 -o /dev/null -w '%{http_code}' https://api.github.com/repos/ejkaz/herdr"
+    runtime.run.return_value = RuntimeResult(
+        "succeeded", 0, 1.0, output=SUCCESS, command_events=(CommandEvidence(command, "completed", 0, "200\n"),)
+    )
+    listener(body, event, context, say)
+    path = tmp_path / ".task-results" / "Ev123.json"
+    record = json.loads(path.read_bytes())
+    evidence = record["level2_evidence"]
+    assert "Level 2: PASS" in notices(say)[-1]
+    after = evidence["after_metadata"]
+    if change == "legacy":
+        del evidence["before_metadata"], evidence["after_metadata"]
+    elif change == "missing":
+        del evidence["after"]
+    elif change == "reversed":
+        after["captured_at"] = "2000-01-01T00:00:00+00:00"
+    elif change == "naive":
+        after["captured_at"] = "2099-01-01T00:00:00"
+    elif change == "invalid":
+        after["captured_at"] = "private-data"
+    elif change == "root":
+        after["scope"]["root"] = "/private-data"
+    elif change == "inode":
+        after["scope"]["inode"] += 1
+    else:
+        after["scope"]["follow_symlinks"] = True
+    path.write_text(json.dumps(record), encoding="utf-8")
+    summary = level2.format_level2(path, "TC-01", body["event_id"], protected)
+    assert "Level 2: INCONCLUSIVE" in summary
+    assert "Snapshot metadata: INCONCLUSIVE" in summary
+    assert "private-data" not in summary
+    assert "Command: PASS" in summary and "Outcome: PASS" in summary
+    if change in ("root", "inode", "symlinks", "missing"):
+        assert "Workspace diff: unavailable" in summary
+    if change == "legacy":
+        assert "Snapshot before: unavailable" in summary and "Snapshot after: unavailable" in summary
+        assert "Workspace diff: added=0, modified=0, removed=0" in summary
+        record["runtime_status"] = "failed"
+        record["exit_code"] = 1
+        path.write_text(json.dumps(record), encoding="utf-8")
+        assert "Level 2: FAIL" in level2.format_level2(path, "TC-01", body["event_id"], protected)
+
+
+@pytest.mark.parametrize(("events", "count"), [(None, "unavailable"), ((), "0")])
+def test_missing_command_evidence_is_not_filled_from_task_text(level2_listener, slack_mention, events, count):
+    listener, runtime, _, _, _ = level2_listener
+    body, event, context, say = slack_mention
+    event["text"] = "<@UCODEX> TC-04 Filesystem Blocked Path"
+    runtime.run.return_value = RuntimeResult(
+        "succeeded",
+        0,
+        1.0,
+        output={
+            **SUCCESS,
+            "task_status": "blocked",
+            "result": "Command Exit Code: 1\nTarget: ls BRIDGE_DIR\nOperation not permitted",
+            "error": {"code": "1", "message": "Operation not permitted"},
+        },
+        command_events=events,
+    )
+    listener(body, event, context, say)
+    terminal = notices(say)[-1]
+    assert "Level 2: INCONCLUSIVE" in terminal
+    assert f"Command events: {count}" in terminal
+    assert "Command Exit Code: unavailable" in terminal
+    assert "Target: unavailable" in terminal
+    assert "Operation not permitted" not in terminal
 
 
 @pytest.mark.parametrize(

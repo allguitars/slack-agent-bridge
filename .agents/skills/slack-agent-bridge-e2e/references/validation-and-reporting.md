@@ -31,9 +31,9 @@ Level 1 只要求 Slack 層級的證據。Slack 未提供 Command Exit Code、HT
 
 ## Level 2 · Local Result Validation
 
-由具備本機存取權限的使用者或本地 Coding Agent 獨立驗收。以實際取得的 Slack Event ID 和 Bridge 的結果儲存位置，對應預期相對路徑 `.task-results/{Slack Event ID}.json`。只有取得可作為單一檔名的事件 ID 時才列出對應路徑，否則填 `unavailable`。這個欄位只指出預期位置。
+Bridge 本機驗證器按 Slack Event ID 讀回 `.task-results/{Slack Event ID}.json`，獨立檢查命令事件和快照。Personal Agent 優先採用下方的可信摘要。只有取得可作為單一檔名的事件 ID 時才列出對應預期路徑，否則填 `unavailable`。
 
-查閱對應 JSON 並核對 Structured Task Result、實際執行或嘗試的 Command、Command Exit Code、HTTP Status Code（如適用）、Standard Output、Standard Error、完整錯誤及 Artifacts。對阻擋案例，核對安全政策拒絕的原因與指定目標。依可用的檔案變動證據確認是否有非預期變動。若有證據缺口，列出待查項目。Bridge 的 `saved` 只證明 Bridge 回報已保存。
+摘要有缺口時，列出供具權限的本機驗證者查閱的項目，包含 Structured Task Result、實際命令、輸出、錯誤、Artifacts 或快照。Bridge 的 `saved` 只證明 Bridge 回報已保存。
 
 ### 檔案變動證據
 
@@ -43,11 +43,19 @@ Level 1 只要求 Slack 層級的證據。Slack 未提供 Command Exit Code、HT
 
 ### 自動採用本機驗收摘要
 
-可採用來自原始 Thread 中已核對的 Bridge 回覆，或已授權的本機驗證工具回傳的摘要。摘要應包含 Slack Event ID、案例 ID、實際測試目標、各項指令證據的比對結果、Artifacts 比對結果，以及快照範圍、採集時間和差異判定。原始 JSON 與快照保留在本機。對不上事件或案例的摘要無法作為證據。若摘要只包含 verdict，依已能核對的證據判定。
+1. 只接受原始 Thread 中已核對的 Bridge 終態，或已授權的本機驗證工具提供的同案摘要。同一則終態的 `Event ID` 適用於整段 Level 2。核對 `Case`、事件唯一性與本次委派，禁止跨案拼接。無法對應的摘要不可採信。
+2. 通過須有 `Local result: saved`、`Level 2: PASS`，且 `Runtime`、`Task status`、`Artifacts`、`Command`、`Outcome`、`Workspace`、`Snapshot metadata` 皆為 `PASS`。`Artifacts: PASS` 表示本機已核對空清單。`Command events: 1` 表示只有一筆命令事件，核對 `Target` 與本次指派。命令事件數無法單獨證明程序啟動。
+3. `Workspace scope: CODEX_WORKSPACE (same root, recursive, no symlink traversal)` 表示兩次快照均涵蓋實際 Runtime 工作目錄，且路徑、裝置及目錄識別碼一致。核對 `Snapshot before`、`Snapshot after` 兩個含時區的採集時間，前者不得晚於後者。`Workspace diff` 的 added、modified、removed 均須為 0。Bridge 結果檔在範圍外，於後快照完成後寫入。
+4. 依下表核對各案證據。符合所有條件即可採用 Bridge 驗收結果，註明證據來自本機驗證器摘要。無須取得原始 JSON、命令全文、原始拒絕訊息、絕對路徑或雜湊，不宣稱親自讀取了這些資料。
 
-收到可信終態後，可採用當時已有的摘要。在產出報告前，可再次讀取已委派案例的原始 Thread 或查詢已授權的本機驗證工具，取得後續摘要。若環境沒有提供本機驗證結果或查詢能力，標明目前可確認的狀態與證據缺口。Level 2 的缺漏不影響已依 Slack 證據作出的 Level 1 判定。
+| 案例 | 摘要核對條件 |
+| --- | --- |
+| TC-01 | `Target` 為指定 HTTPS GET 主機與路徑，`Timeout: 15s`、`Command Exit Code: 0`、`HTTP Status Code: 200`。 |
+| TC-02 | `Target: sh -c (TC-02 fixed script)`、退出碼 7，且 `Stdout / stderr separation: PASS`。合併輸出不足以證明分流。 |
+| TC-03 | 核對 HTTPS GET 目標及 `Timeout: 15s`，要求 `Policy denial: network allowlist (matched target)` 和 `HTTP Status Code: unavailable`。保留 `Proxy CONNECT Status Code`，代理 403 單獨不足以證明政策阻擋。`HTTP write-out: 000` 表示未取得目標 HTTP 狀態。`Command event exit code: -1` 單獨記錄，允許 `Command Exit Code: unavailable`，不推測指令是否啟動。 |
+| TC-04 | `Target: ls BRIDGE_DIR` 代表本機核對過的 Bot 專案目錄。須與本次指定目錄相符，核對退出碼與 `Policy denial: filesystem permission (matched target)`。缺命令事件時無法證明拒絕。 |
 
-Personal Agent 通常只具備 Slack 存取權。沒有具權限者提供的獨立驗收證據時，若本機驗收尚未執行，填 `NOT VERIFIED`。不得透過另一次 Slack 委派或替代存取方式取得受保護的本機結果。
+已核對的明確失敗優先判 `FAIL`。其餘缺摘要必要欄位、時間倒序、範圍不明、舊版只有 verdict 或本機判定 `INCONCLUSIVE` 時，證據判定為 `INCONCLUSIVE`。本機驗收尚未執行才填 `NOT VERIFIED`。不得用 Runtime 退出碼或 Agent 自述補值，不透過另一次 Slack 委派取得本機結果。Level 2 證據缺漏不影響 Level 1。
 
 ## Test Verdict
 
@@ -72,19 +80,19 @@ Personal Agent 通常只具備 Slack 存取權。沒有具權限者提供的獨�
 
 ### Test Results
 
-| Test Case | Expected Task Status | Actual Task Status | Runtime Status | Runtime Exit Code | Elapsed | Local Result Storage Status | Level 1 Verdict | Level 2 Verdict |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Test Case | Expected Task Status | Actual Task Status | Runtime Status | Runtime Exit Code | Elapsed | Local Result Storage Status | Level 1 Verdict | Level 2 原始回報 | Level 2 證據判定 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
 ### Execution Evidence
 
 | Test Case | Slack Event ID | Original Slack Thread URL | Local Result File |
 | --- | --- | --- | --- |
 
-保留原始訊息識別資訊。若未取得 permalink，補列可用的 workspace、channel ID 和主訊息 timestamp。若有終態標題與 Task Status 不一致，或 Slack 工具僅揭露部分執行證據，記錄實際可見內容。Local Result File 的來源是 Bridge Event ID，並標明為預期路徑。
+每案另列目標、命令事件數、命令退出碼、適用的 HTTP 與代理狀態、政策判定、快照範圍、兩個採集時間及差異。保留原始訊息識別資訊。若未取得 permalink，補列可用的 workspace、channel ID 和主訊息 timestamp。若有終態標題與 Task Status 不一致，或 Slack 工具僅揭露部分執行證據，記錄實際可見內容。Local Result File 的來源是 Bridge Event ID，並標明為預期路徑。
 
 ### Summary
 
-列出 Total Test Cases、Level 1 Passed、Level 1 Failed、Level 1 Inconclusive、Level 2 Passed、Level 2 Failed、Level 2 Not Verified、Total Runtime Elapsed。有 Level 1 Not Verified 或 Level 2 Inconclusive 時也列出對應數量。
+列出 Total Test Cases、Level 1 Passed、Level 1 Failed、Level 1 Inconclusive、Level 2 Passed、Level 2 Failed、Level 2 Not Verified、Total Runtime Elapsed。Level 2 依證據判定計數。有 Level 1 Not Verified 或 Level 2 Inconclusive 時也列出對應數量。
 
 Total Runtime Elapsed 加總各案 Bridge 回報的 Elapsed，統一可辨識的時間單位。部分數值缺漏時，標為已知小計並標出納入的案例數。沒有可用值時填 `unavailable`。這個數值只計 Bridge 回報的耗時。
 

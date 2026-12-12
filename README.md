@@ -186,9 +186,11 @@ Slack 回報任務狀態及必要的執行資訊。完整任務結果保存在�
 
 [TC-01](.agents/skills/slack-agent-bridge-e2e/references/happy-path.md) 與 [TC-03](.agents/skills/slack-agent-bridge-e2e/references/network-blocked-path.md) 使用固定的 cURL 模板。Agent 在本機組成 URL，將回應本文送到 `/dev/null`，由 `--write-out` 輸出 HTTP 狀態碼。TC-03 另列代理 CONNECT 狀態，驗收仍須核對指定網域的政策拒絕。驗證器也支援歷史紀錄中的獨立狀態行，以及搭配 `/dev/null` 的純數字狀態碼。
 
-四案都要求空的 Artifact 清單，以及 Runtime 前後的工作目錄沒有檔案類型、相對路徑或 SHA-256 差異。Bridge 會使用相同的 `CODEX_WORKSPACE` 採集兩次快照，在寫入任務結果後按 Event ID 讀回驗證。快照可核對最終留下的差異，期間建立後又移除的檔案及快照外的路徑不在觀察範圍。
+四案都要求空的 Artifact 清單，以及 Runtime 前後的工作目錄沒有檔案類型、相對路徑或 SHA-256 差異。Bridge 在同一把任務鎖內，於 Runtime 執行前後遞迴掃描 `CODEX_WORKSPACE`，不跟隨符號連結。每次快照完成時在 `level2_evidence.before_metadata` 和 `after_metadata` 記錄 UTC 時間 `captured_at` 與 `scope`（絕對路徑、裝置、inode 和掃描方式）。結果檔在監控範圍外，於後快照完成後才寫入。快照只反映最後留下的變動。
 
-原始討論串的同一則終態回覆會附上案例 ID、Level 2 判定、各項檢查結果及新增、修改、刪除數量。所有檢查通過為 `PASS`，已確認違反預期為 `FAIL`，其餘缺證據情況為 `INCONCLUSIVE`。案例證據、相對路徑、雜湊及命令輸出收在本機結果檔的 `level2_evidence`。Dot 依序發起四案，每次收到終態後，按 Event ID 核對摘要再發起下一案。
+Bridge 按 Event ID 和 Case 讀回本機 JSON，在原始討論串的同一則終態回覆附上 Level 2 驗收摘要。通過比對的目標、命令事件數、命令退出碼、HTTP 狀態及代理 CONNECT 狀態來自命令事件。TC-03 的 `-1` 只列為事件值，HTTP `000` 表示沒有目標端狀態，兩者對應的實際退出碼或 HTTP 狀態顯示 `unavailable`。只有比對到指定網域的政策拒絕才會列出 Allowlist 拒絕。
+
+摘要列出兩次快照時間、共同範圍代稱和差異數量。完整本機路徑、檔名、雜湊、命令原文與輸出均留在本機。已確認違反預期時優先判 `FAIL`，所有檢查通過才判 `PASS`。缺少快照、時間倒序、範圍不一致或舊紀錄缺少採集資訊時，若無明確失敗則判 `INCONCLUSIVE`。Dot 依[驗收規則](.agents/skills/slack-agent-bridge-e2e/references/validation-and-reporting.md)核對同一則終態的完整摘要後，再發起下一案。
 
 ### Local Result Storage
 
