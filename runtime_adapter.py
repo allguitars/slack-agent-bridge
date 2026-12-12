@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 
@@ -18,6 +18,15 @@ class RuntimeDiagnostics:
     structured_output: str
 
 
+@dataclass
+class EventDiagnostics:
+    parse_status: str = "empty"
+    lines_read: int = 0
+    command_items_seen: int = 0
+    truncated: bool = False
+    events: list[dict[str, object]] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class RuntimeResult:
     runtime_status: str
@@ -27,6 +36,7 @@ class RuntimeResult:
     detail: str | None = None
     command_events: tuple[CommandEvidence, ...] | None = None
     diagnostics: RuntimeDiagnostics | None = None
+    event_diagnostics: EventDiagnostics | None = None
 
 
 class RuntimeAdapter(Protocol):

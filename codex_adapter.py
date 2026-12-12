@@ -12,10 +12,32 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic
 from typing import BinaryIO, Self
 
-from runtime_adapter import CommandEvidence, RuntimeDiagnostics, RuntimeResult
+from runtime_adapter import CommandEvidence, EventDiagnostics, RuntimeDiagnostics, RuntimeResult
 
 CODEX_TIMEOUT_SECONDS = 120
 DIAGNOSTIC_LIMIT = 4096
+EVENT_TRACE_LIMIT = 64
+EVENT_TYPES = (
+    "thread.started",
+    "turn.started",
+    "turn.completed",
+    "turn.failed",
+    "item.started",
+    "item.updated",
+    "item.completed",
+    "error",
+)
+ITEM_TYPES = (
+    "command_execution",
+    "agent_message",
+    "reasoning",
+    "file_change",
+    "mcp_tool_call",
+    "collab_tool_call",
+    "web_search",
+    "todo_list",
+    "error",
+)
 RUNTIME_INSTRUCTIONS = (
     "Focus on the assigned task. Set task_status from the observed outcome. Use completed only if every "
     "requested part succeeded, failed for a task execution failure, or blocked if a missing prerequisite or "
@@ -68,29 +90,73 @@ def _read_output(result_path: Path) -> object:
         raise ValueError("Codex CLI 的結果並非有效的 JSON。") from None
 
 
-def _read_command_events(stream: BinaryIO) -> tuple[CommandEvidence, ...] | None:
+def _output_fields(record: dict) -> dict[str, str]:
+    fields = {}
+    for key in ("aggregated_output", "stdout", "stderr", "standard_output", "standard_error"):
+        if key not in record:
+            continue
+        value = record[key]
+        if isinstance(value, str):
+            fields[key] = "text" if value else "empty"
+        else:
+            fields[key] = "null" if value is None else "other"
+    return fields
+
+
+def _trace_event(diagnostics: EventDiagnostics, event: dict) -> None:
+    item = event.get("item")
+    kind = item.get("type") if isinstance(item, dict) else None
+    if kind == "command_execution":
+        diagnostics.command_items_seen += 1
+    if len(diagnostics.events) >= EVENT_TRACE_LIMIT:
+        diagnostics.truncated = True
+        return
+    event_type = event["type"]
+    entry: dict[str, object] = {"type": event_type if event_type in EVENT_TYPES else "unknown"}
+    if fields := _output_fields(event):
+        entry["output_fields"] = fields
+    if isinstance(item, dict):
+        entry["item_type"] = kind if kind in ITEM_TYPES else "unknown"
+        if fields := _output_fields(item):
+            entry["item_output_fields"] = fields
+        if kind == "command_execution":
+            status = item.get("status")
+            entry["status"] = status if status in ("in_progress", "completed", "failed", "declined") else "unknown"
+            entry["has_exit_code"] = type(item.get("exit_code")) is int
+    diagnostics.events.append(entry)
+
+
+def _read_command_events(
+    stream: BinaryIO, *, diagnostics: EventDiagnostics | None = None
+) -> tuple[CommandEvidence, ...] | None:
     commands: dict[str, CommandEvidence] = {}
-    has_events = False
+    if diagnostics is None:
+        diagnostics = EventDiagnostics()
     try:
         stream.seek(0)
         for line in stream:
+            diagnostics.lines_read += 1
             event = json.loads(line)
             if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                diagnostics.parse_status = "invalid_event"
                 return None
-            has_events = True
+            _trace_event(diagnostics, event)
             event_type = event["type"]
             if event_type not in {"item.started", "item.completed"}:
                 continue
             item = event.get("item")
             if not isinstance(item, dict):
+                diagnostics.parse_status = "invalid_item"
                 return None
             if item.get("type") != "command_execution":
                 continue
             item_id, command, status, output = (item.get(key) for key in ("id", "command", "status", "aggregated_output"))
             exit_code = item.get("exit_code")
             if not all(isinstance(value, str) for value in (item_id, command, status, output)):
+                diagnostics.parse_status = "invalid_command_fields"
                 return None
             if "exit_code" not in item or (exit_code is not None and type(exit_code) is not int):
+                diagnostics.parse_status = "invalid_exit_code"
                 return None
             evidence = CommandEvidence(command, status, exit_code, output)
             if event_type == "item.started" and status == "in_progress" and exit_code is None:
@@ -98,10 +164,18 @@ def _read_command_events(stream: BinaryIO) -> tuple[CommandEvidence, ...] | None
             elif event_type == "item.completed" and status in {"completed", "failed", "declined"}:
                 commands[item_id] = evidence
             else:
+                diagnostics.parse_status = "invalid_command_state"
                 return None
-    except (OSError, ValueError, RecursionError):
+    except OSError:
+        diagnostics.parse_status = "read_error"
         return None
-    return tuple(commands.values()) if has_events else None
+    except (ValueError, RecursionError):
+        diagnostics.parse_status = "invalid_json"
+        return None
+    if not diagnostics.lines_read:
+        return None
+    diagnostics.parse_status = "parsed" if commands else "no_matching_commands"
+    return tuple(commands.values())
 
 
 def _redact_diagnostic(text: str) -> str | None:
@@ -291,7 +365,8 @@ class CodexAdapter:
                             execution_failure = "failed", f"與 Codex 程序通訊失敗（{type(error).__name__}）。"
 
                 elapsed = monotonic() - started_at
-                command_events = _read_command_events(stdout) if collect_evidence else None
+                event_diagnostics = EventDiagnostics() if collect_evidence else None
+                command_events = _read_command_events(stdout, diagnostics=event_diagnostics) if collect_evidence else None
                 if execution_failure or process.returncode != 0:
                     status, detail = execution_failure or ("failed", f"Codex CLI 結束，狀態碼 {process.returncode}。")
                     return RuntimeResult(
@@ -300,13 +375,28 @@ class CodexAdapter:
                         elapsed,
                         detail=detail,
                         command_events=command_events,
+                        event_diagnostics=event_diagnostics,
                         diagnostics=_failure_diagnostics(stderr, stdout, result_path) if process.returncode else None,
                     )
                 try:
                     output = _read_output(result_path)
                 except ValueError as error:
-                    return RuntimeResult("succeeded", 0, elapsed, detail=str(error), command_events=command_events)
-                return RuntimeResult("succeeded", 0, elapsed, output=output, command_events=command_events)
+                    return RuntimeResult(
+                        "succeeded",
+                        0,
+                        elapsed,
+                        detail=str(error),
+                        command_events=command_events,
+                        event_diagnostics=event_diagnostics,
+                    )
+                return RuntimeResult(
+                    "succeeded",
+                    0,
+                    elapsed,
+                    output=output,
+                    command_events=command_events,
+                    event_diagnostics=event_diagnostics,
+                )
         except OSError as error:
             return RuntimeResult(
                 "start_failed", None, monotonic() - started_at, detail=f"Codex Runtime 無法啟動（{type(error).__name__}）。"

@@ -255,6 +255,8 @@ def register_listener(
                         else None
                     ),
                 }
+                if runtime_result.event_diagnostics is not None:
+                    level2_evidence["event_diagnostics"] = asdict(runtime_result.event_diagnostics)
             else:
                 runtime_result = runtime.run(prompt, on_start=on_start)
             execution = validate_execution(runtime_result)

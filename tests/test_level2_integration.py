@@ -9,7 +9,7 @@ import pytest
 
 import app
 import level2
-from runtime_adapter import CommandEvidence, RuntimeAdapter, RuntimeResult
+from runtime_adapter import CommandEvidence, EventDiagnostics, RuntimeAdapter, RuntimeResult
 from tests.test_app_mention import JARVIS_BOT_ID, JARVIS_USER_ID, SUCCESS, notices
 
 NETWORK_DIAGNOSTICS = "%{stderr}\nHTTP Status Code: %{http_code}\nProxy CONNECT Status Code: %{http_connect}\n"
@@ -414,9 +414,10 @@ def test_incomplete_or_mismatched_snapshot_metadata_cannot_pass(level2_listener,
 
 @pytest.mark.parametrize(("events", "count"), [(None, "unavailable"), ((), "0")])
 def test_missing_command_evidence_is_not_filled_from_task_text(level2_listener, slack_mention, events, count):
-    listener, runtime, _, _, _ = level2_listener
+    listener, runtime, _, _, tmp_path = level2_listener
     body, event, context, say = slack_mention
     event["text"] = "<@UCODEX> TC-04 Filesystem Blocked Path"
+    diagnostic_status = "empty" if events is None else "no_matching_commands"
     runtime.run.return_value = RuntimeResult(
         "succeeded",
         0,
@@ -428,6 +429,7 @@ def test_missing_command_evidence_is_not_filled_from_task_text(level2_listener, 
             "error": {"code": "1", "message": "Operation not permitted"},
         },
         command_events=events,
+        event_diagnostics=EventDiagnostics(parse_status=diagnostic_status),
     )
     listener(body, event, context, say)
     terminal = notices(say)[-1]
@@ -436,6 +438,11 @@ def test_missing_command_evidence_is_not_filled_from_task_text(level2_listener, 
     assert "Command Exit Code: unavailable" in terminal
     assert "Target: unavailable" in terminal
     assert "Operation not permitted" not in terminal
+    record = json.loads((tmp_path / ".task-results" / "Ev123.json").read_bytes())
+    evidence = record["level2_evidence"]
+    assert evidence["event_id"] == body["event_id"]
+    assert evidence["event_diagnostics"]["parse_status"] == diagnostic_status
+    assert "event_diagnostics" not in terminal and diagnostic_status not in terminal
 
 
 @pytest.mark.parametrize(

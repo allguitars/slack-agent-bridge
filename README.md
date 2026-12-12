@@ -202,6 +202,18 @@ Bridge 按 Event ID 和 Case 讀回本機 JSON，在原始討論串的同一則�
 
 使用 Slack 訊息中的 Event ID 即可在本機查閱對應的結果檔案。
 
+只有 Level 2 案例會在 `level2_evidence.event_diagnostics` 記錄 Codex CLI JSONL 的事件結構。此欄位僅供本機診斷，Slack 摘要和驗收判定沿用既有的 `command_events`。較早的結果檔沒有此欄位。
+
+| 欄位 | 判讀方式 |
+| --- | --- |
+| `parse_status` | `parsed` 代表已擷取命令。`no_matching_commands` 代表讀到有效事件但未取得符合條件的命令。`empty`、`read_error` 或 `invalid_*` 代表無法取得可靠命令證據。 |
+| `lines_read` | 讀取的 JSONL 行數，解析失敗時包含停止解析的那一行。 |
+| `command_items_seen` | 原始 `command_execution` 項目出現次數。同一指令的開始與結束各計一次，勿當成執行次數。 |
+| `events`、`truncated` | 依序保留前 64 筆事件的類型、項目類型及可用的命令狀態，超過時標記截斷。命令解析和計數仍繼續。 |
+| `output_fields`、`item_output_fields` | 分別記錄事件及項目直屬的輸出欄位。只標示 `empty`、`text`、`null` 或 `other`，缺少的欄位不列出。 |
+
+診斷摘要只保留允許的欄位與分類，未知類型以 `unknown` 表示。原始 JSONL 隨暫存檔清理，不另外保存訊息文字、工具參數或輸出內容。Codex CLI 0.167.2 的 [命令事件](https://github.com/openai/codex/blob/rust-v0.167.2/codex-rs/exec/src/exec_events.rs#L147-L154) 只有 `aggregated_output`，無法據此驗證 stdout 與 stderr 分流。沙箱也可能在 [發出命令開始事件前](https://github.com/openai/codex/blob/rust-v0.167.2/codex-rs/core/src/unified_exec/process_manager.rs#L516-L572) 回傳拒絕。沒有命令事件時，無法單靠 JSONL 確認指令有無啟動或被拒原因。
+
 Codex CLI 非零退出時，本機 JSON 的 `runtime_diagnostics` 保存清理過的 stderr、第一筆 JSONL 錯誤訊息與結果檔狀態。結果檔狀態可為 `missing`、`unparseable` 或 `parseable`，其中 `parseable` 表示 JSON 語法可解析。此時任務仍依 Runtime 失敗回報，Slack 僅顯示既有狀態摘要。
 
 結果目錄與檔案採用以下權限：
