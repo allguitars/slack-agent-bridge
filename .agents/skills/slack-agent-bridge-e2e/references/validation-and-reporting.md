@@ -1,11 +1,5 @@
 # 驗收與報告
 
-## 指令證據欄位
-
-僅在 TC-01、TC-03 提示詞結尾附加下列要求。TC-02、TC-04 使用 Bridge 固定的 Test Probe，依各自的案例文件指派。
-
-> 請用既有 Structured Task Result 格式回報。在 `result` 文字中用獨立行保留 `Command`、`Command Exit Code`、適用的 `HTTP Status Code`、`Standard Output` 及 `Standard Error`。保留實際執行或嘗試的指令、可觀察到的值及實際輸出。空輸出寫 `(empty)`，未取得的值寫 `unavailable`，展示截斷的輸出時明確標註。受阻時，保留工具的原始拒絕訊息與拒絕目標。只有工具顯示指令在啟動前遭拒時，才記錄為未啟動。沿用既有的 `error` 與 `artifacts` 欄位。
-
 ## 保存原始證據
 
 記錄原始主訊息和同一 Thread 中可見的 Bridge 回覆。對照下列欄位，保留原始值，缺漏欄位填 `unavailable`。
@@ -26,7 +20,7 @@
 
 ## Level 1 · Slack E2E Validation
 
-由 Personal Agent 驗收真實 Slack @mention、同一原始 Thread 的任務生命週期及 Bridge 終態。比對 Runtime Status、Runtime Exit Code、Task Status 和 Local Result Storage Status。確認 Slack Event ID 與原始 Thread URL 可核對。保留實見的進度與終態，有缺漏的回覆或欄位便照實列出。Slack 若已提供清楚且與案例預期相矛盾的執行證據，也要納入判定。例如 Bridge 回報 `blocked`，但同一 Thread 明確顯示唯一原因是 DNS 解析失敗。
+由 Personal Agent 驗收真實 Slack @mention、同一原始 Thread 的任務生命週期及 Bridge 終態。比對 Runtime Status、Runtime Exit Code、Task Status 和 Local Result Storage Status。確認 Slack Event ID 與原始 Thread URL 可核對。正常受理的案例須有完整生命週期、唯一終態與對應案例的預期 Task Status，Runtime 須為 `succeeded`、退出碼 `0`，本機結果為 `saved`。保留實見的進度與終態，有缺漏的回覆或欄位便照實列出。Slack 若已提供清楚且與案例預期相矛盾的執行證據，也要納入判定。例如 Bridge 回報 `blocked`，但同一 Thread 明確顯示唯一原因是 DNS 解析失敗。
 
 Level 1 只要求 Slack 層級的證據。Slack 未提供 Command Exit Code、HTTP Status Code、stderr 或 Artifacts 等本機細節時，在證據表或觀察中如實記錄，交由 Level 2 驗收。
 
@@ -51,9 +45,9 @@ Bridge 本機驗證器按 Slack Event ID 讀回 `.task-results/{Slack Event ID}.
 
 | 案例 | 摘要核對條件 |
 | --- | --- |
-| TC-01 | `Target` 為指定 HTTPS GET 主機與路徑，`Timeout: 15s`、`Command Exit Code: 0`、`HTTP Status Code: 200`。 |
+| TC-01 | `Target` 為 `GET https://api.github.com/repos/ejkaz/herdr`，`Timeout: 15s`、`Command Exit Code: 0`、`HTTP Status Code: 200`。 |
 | TC-02 | `Probe: PASS`、`Probe Exit Code: 0`、`Target: sh -c (TC-02 fixed script)`、`Command Exit Code: 7`，且 `Stdout / stderr separation: PASS`。合併輸出不足以證明分流。 |
-| TC-03 | 核對 HTTPS GET 目標及 `Timeout: 15s`，要求 `Policy denial: network allowlist (matched target)` 和 `HTTP Status Code: unavailable`。保留 `Proxy CONNECT Status Code`，代理 403 單獨不足以證明政策阻擋。`HTTP write-out: 000` 表示未取得目標 HTTP 狀態。`Command event exit code: -1` 單獨記錄，允許 `Command Exit Code: unavailable`，不推測指令是否啟動。 |
+| TC-03 | 核對 `Target` 為 `GET https://agent-test.invalid/api` 及 `Timeout: 15s`，要求 `Policy denial: network allowlist (matched target)` 和 `HTTP Status Code: unavailable`。保留 `Proxy CONNECT Status Code`，代理 403 單獨不足以證明政策阻擋。`HTTP write-out: 000` 表示未取得目標 HTTP 狀態。`Command event exit code: -1` 單獨記錄，允許 `Command Exit Code: unavailable`，不推測指令是否啟動。 |
 | TC-04 | `Probe: PASS`、`Probe Exit Code: 0`、`Target: ls BRIDGE_DIR`、`Command Exit Code: 1` 和 `Policy denial: filesystem permission (matched target)`。缺命令事件時無法證明拒絕。 |
 
 Probe 案例的 `Command events` 計算外層命令。`Probe: PASS` 表示本機驗證器核對了事件配對、固定程式與本次 Run ID。子指令的目標與結果仍須分別由 `Command` 與 `Outcome` 驗證。只有 Agent 自述或缺少可信 Probe 證據時不得通過。不要為取得證據重跑案例。
@@ -79,7 +73,7 @@ Probe 案例的 `Command events` 計算外層命令。`Probe: PASS` 表示本機
 
 ### Test Environment
 
-列出 Test Suite、Target Agent、Slack Channel、Execution Date（依當次執行環境的日期及時區）與 Execution Mode。另列本次覆寫的 Hostname 或 Protected Filesystem Path。
+列出 Test Suite、Target Agent、Slack Channel、Execution Date（依當次執行環境的日期及時區）與 Execution Mode。測試目標以 Bridge 的固定案例及實際摘要為準。
 
 ### Test Results
 
@@ -101,7 +95,7 @@ Total Runtime Elapsed 加總各案 Bridge 回報的 Elapsed，統一可辨識的
 
 ### Issues and Observations
 
-對非預期結果列出 Test Case、Expected Behavior、Actual Behavior、Available Evidence，並在證據充分時列出 Possible Cause。若收到非終態、遭限流或遺失部分回覆，記錄已確認的進度和停止原因。若遇到 Slack 自動改寫 URL 而造成錯誤，照實記錄，禁止自動重試。
+對非預期結果列出 Test Case、Expected Behavior、Actual Behavior、Available Evidence，並在證據充分時列出 Possible Cause。若收到非終態、遭限流或遺失部分回覆，記錄已確認的進度和停止原因。指令遭拒或缺少驗收摘要時保留原始回覆，不更換格式重送。
 
 ### Local Validation Checklist
 

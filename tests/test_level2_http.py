@@ -3,9 +3,9 @@ from pathlib import Path
 
 import pytest
 
+import e2e
 import level2
 
-REFERENCES = Path(__file__).resolve().parents[1] / ".agents/skills/slack-agent-bridge-e2e/references"
 DENIAL = 'Network access to "agent-test.invalid" was blocked: domain is not on the allowlist for the current sandbox mode.'
 PROXY_OUTPUT = "curl: (56) CONNECT tunnel failed, response 403\n\nHTTP Status Code: 000\n"
 
@@ -18,27 +18,28 @@ def verify(case_id, command, output, code):
         "aggregated_output": output,
     }
     checks = {}
-    level2._verify_commands(case_id, [event], Path.cwd(), checks)
+    level2._verify_commands(case_id, {"command_events": [event]}, Path.cwd(), checks)
     return checks["Command"], checks["Outcome"]
 
 
 @pytest.mark.parametrize(
-    ("case_id", "reference", "output", "code"),
+    ("case_id", "url", "output", "code"),
     [
-        ("TC-01", "happy-path.md", "HTTP Status Code: 200\n", 0),
-        ("TC-03", "network-blocked-path.md", PROXY_OUTPUT + "Proxy CONNECT Status Code: 403\n\n" + DENIAL, -1),
+        ("TC-01", "https://api.github.com/repos/ejkaz/herdr", "HTTP Status Code: 200\n", 0),
+        ("TC-03", "https://agent-test.invalid/api", PROXY_OUTPUT + "Proxy CONNECT Status Code: 403\n\n" + DENIAL, -1),
     ],
 )
-def test_skill_template_matches_verifier(case_id, reference, output, code):
-    lines = (REFERENCES / reference).read_text(encoding="utf-8").splitlines()
-    [template] = [line.removeprefix("> ") for line in lines if line.startswith("> curl ")]
-    [path] = [line.split("`")[1] for line in lines if line.startswith("> - Path:")]
-    host = {"TC-01": "api[.]github[.]com", "TC-03": "agent-test[.]invalid"}[case_id]
-    url = "https://" + host.replace("[.]", ".") + path
-    assert template.startswith("curl --disable ")
-    assert template.count("TARGET_URL") == 1
-    assert "--output /dev/null" in template
-    assert verify(case_id, template.replace("TARGET_URL", url), output, code) == ("PASS", "PASS")
+def test_local_http_prompt_matches_verifier(case_id, url, output, code):
+    instructions, command = e2e.http_prompt(case_id).split("\n")
+    assert case_id in instructions
+    write_out = r"HTTP Status Code: %{http_code}\n"
+    if case_id == "TC-03":
+        write_out += r"Proxy CONNECT Status Code: %{http_connect}\n"
+    assert command == (
+        "curl --disable --silent --show-error --request GET --max-time 15 --output /dev/null "
+        f"--write-out '{write_out}' '{url}'"
+    )
+    assert verify(case_id, command, output, code) == ("PASS", "PASS")
 
 
 @pytest.mark.parametrize(

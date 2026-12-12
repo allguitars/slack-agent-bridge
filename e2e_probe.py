@@ -16,6 +16,21 @@ def _unique_fields(pairs):
     return fields
 
 
+def matches_command(command: str, expected: str) -> bool:
+    if command == expected:
+        return True
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    return (
+        len(words) == 3
+        and words[0] in ("/bin/sh", "/bin/bash", "/bin/zsh")
+        and words[1] in ("-c", "-lc")
+        and words[2] == expected
+    )
+
+
 @dataclass(frozen=True)
 class Probe:
     case_id: str
@@ -52,21 +67,6 @@ class Probe:
             "An explicit permission denial means blocked. A missing path means failed. "
             "If no evidence is available, report the limitation without guessing or retrying. "
             "Do not list filenames. No artifacts.\n" + self.command
-        )
-
-    def matches(self, command: str) -> bool:
-        expected = self.command
-        if command == expected:
-            return True
-        try:
-            words = shlex.split(command)
-        except ValueError:
-            return False
-        return (
-            len(words) == 3
-            and words[0] in ("/bin/sh", "/bin/bash", "/bin/zsh")
-            and words[1] in ("-c", "-lc")
-            and words[2] == expected
         )
 
     def parse(self, output: str) -> dict | None:

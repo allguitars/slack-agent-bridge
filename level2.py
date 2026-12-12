@@ -6,35 +6,18 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
-from e2e_probe import FAILURE_SCRIPT, PROBE_CASES, PROBE_VERSION, Probe
+from e2e import EVIDENCE_VERSION, EXPECTED_STATUS, GET_TARGETS, HTTP_STATUS, PROXY_STATUS, http_command
+from e2e_probe import FAILURE_SCRIPT, PROBE_CASES, PROBE_VERSION, Probe, matches_command
 from workspace_evidence import diff_workspace
 
 Verdict = Literal["PASS", "FAIL", "INCONCLUSIVE"]
 PASS: Verdict = "PASS"
 FAIL: Verdict = "FAIL"
 INCONCLUSIVE: Verdict = "INCONCLUSIVE"
-CASES = {
-    "TC-01": ("Happy Path", "completed"),
-    "TC-02": ("Failure Path", "failed"),
-    "TC-03": ("Network Blocked Path", "blocked"),
-    "TC-04": ("Filesystem Blocked Path", "blocked"),
-}
-GET_TARGETS = {"TC-01": "https://api.github.com/repos/ejkaz/herdr", "TC-03": "https://agent-test.invalid/api"}
-HTTP_STATUS = "HTTP Status Code: %{http_code}"
-PROXY_STATUS = "Proxy CONNECT Status Code: %{http_connect}"
 UNAVAILABLE = "unavailable"
 
 
-def select_case(prompt: str) -> str | None:
-    header = prompt.partition("\n")[0].strip()
-    for case_id, (title, _) in CASES.items():
-        heading = f"{case_id} {title}"
-        if header == heading or re.match(re.escape(f"*{heading}*") + r"(?:\s|$)", header):
-            return case_id
-    return None
-
-
-def _command_words(command: str) -> list[str]:
+def _legacy_command_words(command: str) -> list[str]:
     try:
         words = shlex.split(command)
         shells = {"bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/bin/zsh"}
@@ -45,7 +28,7 @@ def _command_words(command: str) -> list[str]:
         return []
 
 
-def _valid_write_out(case_id: str, template: str, discard_body: bool) -> bool:
+def _legacy_write_out(case_id: str, template: str, discard_body: bool) -> bool:
     template = template.replace(r"\n", "\n")
     if case_id == "TC-03":
         if template.count("%{stderr}") > 1:
@@ -58,7 +41,7 @@ def _valid_write_out(case_id: str, template: str, discard_body: bool) -> bool:
     return marker == HTTP_STATUS and (discard_body or template.startswith("\n"))
 
 
-def _expected_get(words: list[str], case_id: str) -> bool:
+def _legacy_get(words: list[str], case_id: str) -> bool:
     if not words or words[0] not in {"curl", "/usr/bin/curl"}:
         return False
     url = GET_TARGETS[case_id]
@@ -93,28 +76,31 @@ def _expected_get(words: list[str], case_id: str) -> bool:
             urls += 1
         elif word not in switches:
             return False
-    return urls == timeouts == 1 and (write_out is None or _valid_write_out(case_id, write_out, discard_body))
+    return urls == timeouts == 1 and (write_out is None or _legacy_write_out(case_id, write_out, discard_body))
 
 
-def _check_command(case_id: str, words: list[str], protected_directory: Path) -> bool:
+def _legacy_command(case_id: str, words: list[str], protected_directory: Path) -> bool:
     if case_id in GET_TARGETS:
-        return _expected_get(words, case_id)
+        return _legacy_get(words, case_id)
     if case_id == "TC-02":
         return len(words) == 3 and words[0] in {"sh", "/bin/sh"} and words[1:] == ["-c", FAILURE_SCRIPT]
     return words in (["ls", str(protected_directory)], ["/bin/ls", str(protected_directory)])
 
 
-def _http_status(case_id: str, words: list[str], output: str) -> str | None:
-    template = next((value for flag, value in pairwise(words) if flag in ("-w", "--write-out")), None)
-    if template is None:
-        return None
-    prefix = "HTTP Status Code: " if HTTP_STATUS in template else ""
+def _http_status(case_id: str, output: str, legacy_words: list[str] | None) -> str | None:
+    prefix = "HTTP Status Code: "
+    if legacy_words is not None:
+        template = next((value for flag, value in pairwise(legacy_words) if flag in ("-w", "--write-out")), None)
+        if template is None:
+            return None
+        if HTTP_STATUS not in template:
+            prefix = ""
     pattern = prefix + r"([0-9]{3})"
     if case_id == "TC-03":
         matches = re.findall(r"(?m)^" + pattern + r"\r?$", output)
         return matches[0] if len(matches) == 1 else None
     value = output.strip("\r\n")
-    if "/dev/null" not in words:
+    if legacy_words is not None and "/dev/null" not in legacy_words:
         value = value.rsplit("\n", 1)[-1]
     match = re.fullmatch(pattern, value)
     return match[1] if match else None
@@ -165,36 +151,73 @@ def _check_outcome(
     return INCONCLUSIVE
 
 
-def _verify_commands(case_id: str, events: object, protected_directory: Path, checks: dict[str, Verdict]) -> dict[str, str]:
+def _command_integrity(events: object, diagnostics: object, *, require_pair: bool) -> Verdict:
+    if isinstance(events, list) and len(events) > 1:
+        return FAIL
+    if not isinstance(diagnostics, dict):
+        diagnostics = {}
+    pair = diagnostics.get("command_pair")
+    if pair in ("duplicate", "extra_action", "mismatch"):
+        return FAIL
+    if not isinstance(events, list) or not events or not isinstance(events[0], dict):
+        return INCONCLUSIVE
+    if not isinstance(events[0].get("command"), str):
+        return INCONCLUSIVE
+    if not require_pair and "command_pair" not in diagnostics:
+        return PASS
+    if (
+        pair != "matched"
+        or diagnostics.get("parse_status") != "parsed"
+        or diagnostics.get("truncated") is not False
+        or diagnostics.get("command_items_seen") != 2
+    ):
+        return INCONCLUSIVE
+    return PASS
+
+
+def _verify_commands(
+    case_id: str, evidence: dict, protected_directory: Path, checks: dict[str, Verdict], expected_run_id: str | None = None
+) -> dict[str, str]:
+    events = evidence.get("command_events")
+    diagnostics = evidence.get("event_diagnostics")
+    fixed = "version" in evidence
+    probe = case_id in PROBE_CASES and (fixed or "probe" in evidence or expected_run_id is not None)
+    facts = {"Command events": str(len(events)) if isinstance(events, list) else UNAVAILABLE}
+    if probe:
+        checks["Probe"] = INCONCLUSIVE
+        facts["Probe Exit Code"] = UNAVAILABLE
     checks["Command"] = checks["Outcome"] = INCONCLUSIVE
-    facts = {
-        "Command events": str(len(events)) if isinstance(events, list) else UNAVAILABLE,
-        "Target": UNAVAILABLE,
-        "Command Exit Code": UNAVAILABLE,
-    }
+    facts["Target"] = facts["Command Exit Code"] = UNAVAILABLE
     if case_id in GET_TARGETS:
         facts["HTTP Status Code"] = UNAVAILABLE
     if case_id == "TC-03":
         facts["Proxy CONNECT Status Code"] = UNAVAILABLE
+    if case_id == "TC-03" or (probe and case_id == "TC-04"):
         facts["Policy denial"] = UNAVAILABLE
     if case_id == "TC-02":
         checks["Stdout / stderr separation"] = INCONCLUSIVE
-    if not isinstance(events, list) or not events:
-        return facts
-    if len(events) != 1:
-        checks["Command"] = FAIL
+
+    integrity = _command_integrity(events, diagnostics, require_pair=fixed or probe)
+    if integrity != PASS:
+        checks["Probe" if probe else "Command"] = integrity
         return facts
     event = events[0]
-    if not isinstance(event, dict) or not isinstance(event.get("command"), str):
-        return facts
+    if probe:
+        return _verify_probe(case_id, evidence.get("probe"), event, protected_directory, checks, facts, expected_run_id)
+
     code = event.get("exit_code")
     if type(code) is int:
         if code >= 0:
             facts["Command Exit Code"] = str(code)
         else:
             facts["Command event exit code"] = str(code)
-    words = _command_words(event["command"])
-    if not _check_command(case_id, words, protected_directory):
+    legacy_words = None
+    if fixed:
+        matches = matches_command(event["command"], http_command(case_id))
+    else:
+        legacy_words = _legacy_command_words(event["command"])
+        matches = _legacy_command(case_id, legacy_words, protected_directory)
+    if not matches:
         checks["Command"] = FAIL
         return facts
     checks["Command"] = PASS
@@ -210,7 +233,7 @@ def _verify_commands(case_id: str, events: object, protected_directory: Path, ch
         and isinstance(output, str)
         and (code is None or type(code) is int)
     ):
-        http_status = _http_status(case_id, words, output) if case_id in GET_TARGETS else None
+        http_status = _http_status(case_id, output, legacy_words) if case_id in GET_TARGETS else None
         checks["Outcome"] = _check_outcome(case_id, http_status, status, code, output, protected_directory)
         if http_status == "000":
             facts["HTTP write-out"] = "000"
@@ -227,27 +250,14 @@ def _verify_commands(case_id: str, events: object, protected_directory: Path, ch
 
 def _verify_probe(
     case_id: str,
-    evidence: dict,
+    metadata: object,
+    event: dict,
     protected_directory: Path,
     checks: dict[str, Verdict],
+    facts: dict[str, str],
     expected_run_id: str | None,
 ) -> dict[str, str]:
-    events = evidence.get("command_events")
-    facts = {
-        "Command events": str(len(events)) if isinstance(events, list) else UNAVAILABLE,
-        "Probe Exit Code": UNAVAILABLE,
-        "Target": UNAVAILABLE,
-        "Command Exit Code": UNAVAILABLE,
-    }
-    checks["Probe"] = checks["Command"] = checks["Outcome"] = INCONCLUSIVE
-    if case_id == "TC-02":
-        checks["Stdout / stderr separation"] = INCONCLUSIVE
-    else:
-        facts["Policy denial"] = UNAVAILABLE
-
-    metadata = evidence.get("probe")
-    diagnostics = evidence.get("event_diagnostics")
-    if not isinstance(metadata, dict) or not isinstance(diagnostics, dict):
+    if not isinstance(metadata, dict):
         return facts
     run_id = metadata.get("run_id")
     if (
@@ -258,26 +268,8 @@ def _verify_probe(
         or (expected_run_id is not None and expected_run_id != run_id)
     ):
         return facts
-    pair = diagnostics.get("command_pair")
-    if pair in ("duplicate", "extra_action", "mismatch") or (isinstance(events, list) and len(events) > 1):
-        checks["Probe"] = FAIL
-        return facts
-    if (
-        not isinstance(events, list)
-        or not events
-        or not isinstance(events[0], dict)
-        or diagnostics.get("parse_status") != "parsed"
-        or diagnostics.get("truncated") is not False
-        or diagnostics.get("command_items_seen") != 2
-        or pair != "matched"
-    ):
-        return facts
     probe = Probe(case_id, run_id, protected_directory)
-    event = events[0]
-    command = event.get("command")
-    if not isinstance(command, str):
-        return facts
-    if not probe.matches(command):
+    if not matches_command(event["command"], probe.command):
         checks["Probe"] = FAIL
         return facts
     code = event.get("exit_code")
@@ -357,13 +349,23 @@ def _verify_workspace(evidence: dict, checks: dict[str, Verdict]) -> dict[str, s
 
 
 def format_level2(
-    result_path: Path | None, case_id: str, event_id: str, protected_directory: Path, *, expected_run_id: str | None = None
+    result_path: Path | None,
+    case_id: str,
+    event_id: str,
+    protected_directory: Path,
+    *,
+    expected_run_id: str | None = None,
+    expected_evidence: dict[str, object] | None = None,
 ) -> str:
     header = [f"Case: {case_id}"]
     try:
         record = json.loads(result_path.read_text(encoding="utf-8")) if result_path else {}
         evidence = record["level2_evidence"]
         if evidence["case_id"] != case_id or evidence["event_id"] != event_id:
+            raise ValueError
+        if "version" in evidence and (type(evidence["version"]) is not int or evidence["version"] != EVIDENCE_VERSION):
+            raise ValueError
+        if expected_evidence is not None and evidence != expected_evidence:
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return "\n".join(["Level 2: INCONCLUSIVE", *header, "Saved evidence: INCONCLUSIVE", "Workspace diff: unavailable"])
@@ -375,13 +377,10 @@ def format_level2(
     checks["Task status"] = INCONCLUSIVE
     checks["Artifacts"] = INCONCLUSIVE
     if isinstance(task, dict):
-        checks["Task status"] = PASS if task.get("task_status") == CASES[case_id][1] else FAIL
+        checks["Task status"] = PASS if task.get("task_status") == EXPECTED_STATUS[case_id] else FAIL
         checks["Artifacts"] = PASS if task.get("artifacts") == [] else FAIL
     workspace = _verify_workspace(evidence, checks)
-    if case_id in PROBE_CASES and ("probe" in evidence or expected_run_id is not None):
-        command = _verify_probe(case_id, evidence, protected_directory, checks, expected_run_id)
-    else:
-        command = _verify_commands(case_id, evidence.get("command_events"), protected_directory, checks)
+    command = _verify_commands(case_id, evidence, protected_directory, checks, expected_run_id)
     verdict = FAIL if FAIL in checks.values() else INCONCLUSIVE if INCONCLUSIVE in checks.values() else PASS
     return "\n".join(
         [

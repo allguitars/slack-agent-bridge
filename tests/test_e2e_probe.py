@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import level2
-from e2e_probe import Probe
+from e2e_probe import Probe, matches_command
 from tests.test_codex_evidence import trace
 
 RUN_ID = "1a" * 12
@@ -57,7 +57,7 @@ def verify(probe, records, expected_run_id=RUN_ID):
         "command_events": [asdict(c) for c in commands] if commands is not None else None,
     }
     checks = {}
-    facts = level2._verify_probe(probe.case_id, evidence, probe.protected_directory, checks, expected_run_id)
+    facts = level2._verify_commands(probe.case_id, evidence, probe.protected_directory, checks, expected_run_id)
     return checks, facts
 
 
@@ -66,7 +66,7 @@ def test_probe_is_one_fixed_invocation_without_shell_interpolation(case, tmp_pat
     probe = Probe(case, RUN_ID, tmp_path / "a 'quoted' $(name)")
     interpreter, *options, source = shlex.split(probe.command)
     assert interpreter == "/usr/bin/python3" and options == ["-I", "-S", "-B", "-c"]
-    assert probe.matches(probe.command)
+    assert matches_command(probe.command, probe.command)
     argv = (
         ["/bin/sh", "-c", 'echo "Intentional test failure" >&2; exit 7']
         if case == "TC-02"

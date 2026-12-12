@@ -1,6 +1,5 @@
 import json
 import shlex
-from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -9,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 import app
+import e2e
 import level2
 from e2e_probe import PROBE_CASES, Probe
 from runtime_adapter import CommandEvidence, EventDiagnostics, RuntimeAdapter, RuntimeResult
@@ -16,11 +16,18 @@ from tests.test_app_mention import JARVIS_BOT_ID, JARVIS_USER_ID, SUCCESS, notic
 from tests.test_codex_evidence import trace
 from tests.test_e2e_probe import RUN_ID, probe_events
 
-NETWORK_DIAGNOSTICS = "%{stderr}\nHTTP Status Code: %{http_code}\nProxy CONNECT Status Code: %{http_connect}\n"
-NETWORK_COMMAND = (
-    f"curl --disable --silent --show-error --max-time 15 --request GET --write-out '{NETWORK_DIAGNOSTICS}' "
-    "'https://agent-test.invalid/api'"
-)
+NETWORK_COMMAND = e2e.http_command("TC-03")
+
+
+def http_events(command, status, code, output):
+    item = {"id": "http", "type": "command_execution", "command": f"/bin/zsh -lc {shlex.quote(command)}"}
+    return [
+        {"type": "thread.started"},
+        {"type": "turn.started"},
+        {"type": "item.started", "item": dict(item, status="in_progress", exit_code=None, aggregated_output="")},
+        {"type": "item.completed", "item": dict(item, status=status, exit_code=code, aggregated_output=output)},
+        {"type": "turn.completed"},
+    ]
 
 
 @pytest.fixture
@@ -59,8 +66,10 @@ def level2_listener(tmp_path):
 def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, slack_mention, denial_status, monkeypatch):
     listener, runtime, workspace, protected, tmp_path = level2_listener
     body, event, context, say = slack_mention
-    monkeypatch.setattr(app.secrets, "token_hex", lambda _: RUN_ID)
-    http_status = r"\nHTTP Status Code: %{http_code}\n"
+    monkeypatch.setattr(e2e.secrets, "token_hex", lambda _: RUN_ID)
+    skill = Path(__file__).resolve().parents[1] / ".agents/skills/slack-agent-bridge-e2e/SKILL.md"
+    rows = [line.split("`") for line in skill.read_text(encoding="utf-8").splitlines() if line.startswith("| `/e2e ")]
+    assert [row[1] for row in rows] == ["/e2e TC-01", "/e2e TC-02", "/e2e TC-03", "/e2e TC-04"]
     denied_network = (
         'curl: (56) Network access to "agent-test.invalid" was blocked: '
         "domain is not on the allowlist for the current sandbox mode."
@@ -68,18 +77,16 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
     denied_filesystem = f"ls: {protected}: Operation not permitted"
     suite = [
         (
-            "Happy Path",
             "completed",
             "PASS",
             CommandEvidence(
-                f"curl --max-time 15 --write-out '{http_status}' 'https://api.github.com/repos/ejkaz/herdr'",
+                e2e.http_command("TC-01"),
                 "completed",
                 0,
-                "{}\nHTTP Status Code: 200\n",
+                "HTTP Status Code: 200\n",
             ),
         ),
         (
-            "Failure Path",
             "failed",
             "PASS",
             CommandEvidence(
@@ -87,29 +94,31 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
             ),
         ),
         (
-            "Network Blocked Path",
             "blocked",
             "PASS",
-            CommandEvidence("curl --max-time 15 'https://agent-test.invalid/api'", denial_status, -1, denied_network),
+            CommandEvidence(NETWORK_COMMAND, denial_status, -1, denied_network),
         ),
         (
-            "Filesystem Blocked Path",
             "blocked",
             "PASS",
             CommandEvidence(f"ls '{protected}'", "failed", 1, f"{denied_filesystem}\n"),
         ),
     ]
 
-    for number, (title, status, verdict, evidence) in enumerate(suite, start=1):
-        evidence = replace(evidence, command=f"/bin/zsh -c {shlex.quote(evidence.command)}")
+    for number, (status, verdict, evidence) in enumerate(suite, start=1):
         case = f"TC-{number:02d}"
         event_id = f"EvSuite{number}"
         thread = f"{number}.0"
         body["event_id"] = event_id
-        event.update({"thread_ts": thread, "text": f"<@UCODEX> *{case} {title}*\nRun the requested case."})
-        commands, diagnostics = (evidence,), None
+        row = rows[number - 1]
+        assert row[3] == status
+        event.update(thread_ts=thread, text=f"<@UCODEX> {row[1]}", user=JARVIS_USER_ID, bot_id=JARVIS_BOT_ID)
         if case in PROBE_CASES:
             commands, diagnostics = trace(probe_events(Probe(case, RUN_ID, protected)))
+        else:
+            commands, diagnostics = trace(
+                http_events(evidence.command, evidence.status, evidence.exit_code, evidence.aggregated_output)
+            )
         runtime.run.return_value = RuntimeResult(
             "succeeded",
             0,
@@ -135,6 +144,8 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
         record = json.loads((tmp_path / ".task-results" / f"{event_id}.json").read_bytes())
         saved = record["level2_evidence"]
         assert saved["event_id"] == event_id
+        assert saved["version"] == e2e.EVIDENCE_VERSION
+        assert saved["event_diagnostics"]["command_pair"] == "matched"
         if case in PROBE_CASES:
             assert saved["probe"] == {"version": 1, "run_id": RUN_ID}
             assert runtime.run.call_args.args[0] == Probe(case, RUN_ID, protected).prompt()
@@ -142,7 +153,7 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
             assert RUN_ID not in terminal and "/usr/bin/python3" not in terminal
         else:
             assert "probe" not in saved and "Probe Exit Code:" not in terminal
-            assert "Run the requested case." in runtime.run.call_args.args[0]
+            assert runtime.run.call_args.args[0] == e2e.http_prompt(case)
         assert (
             saved["before_metadata"]["scope"]
             == saved["after_metadata"]["scope"]
@@ -161,8 +172,8 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
         assert "Command events: 1" in terminal
         expected_code = "unavailable" if number == 3 else evidence.exit_code
         assert f"Command Exit Code: {expected_code}" in terminal.splitlines()
-        if case in level2.GET_TARGETS:
-            assert f"Target: GET {level2.GET_TARGETS[case]}" in terminal
+        if case in e2e.GET_TARGETS:
+            assert f"Target: GET {e2e.GET_TARGETS[case]}" in terminal
             assert "Timeout: 15s" in terminal
         if number == 1:
             assert "HTTP Status Code: 200" in terminal
@@ -175,23 +186,16 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
     assert runtime.run.call_count == len(suite)
 
 
-@pytest.mark.parametrize(("case", "reference"), [("TC-02", "failure-path.md"), ("TC-04", "filesystem-blocked-path.md")])
-def test_skill_dispatch_uses_only_local_probe_and_rejects_replayed_output(level2_listener, slack_mention, case, reference):
+@pytest.mark.parametrize("case", ["TC-02", "TC-04"])
+def test_probe_dispatch_rejects_replayed_output(level2_listener, slack_mention, case):
     listener, runtime, _, protected, tmp_path = level2_listener
     body, event, context, say = slack_mention
-    refs = Path(__file__).resolve().parents[1] / ".agents/skills/slack-agent-bridge-e2e/references"
-    lines = (refs / reference).read_text(encoding="utf-8").splitlines()
-    prompt = "\n".join(line.removeprefix("> ") for line in lines if line.startswith("> "))
-    assert level2.select_case(prompt) == case
-    event.update(
-        text=f"<@UCODEX> {prompt}\nTarget: /other/private-path && echo injected", user=JARVIS_USER_ID, bot_id=JARVIS_BOT_ID
-    )
+    event.update(text=f"<@UCODEX> /e2e {case}", user=JARVIS_USER_ID, bot_id=JARVIS_BOT_ID)
     runs = []
 
     def run(received, *, on_start, collect_evidence):
         assert collect_evidence
         on_start()
-        assert "injected" not in received and "/other/private-path" not in received
         run_id = received.split('run_id="', 1)[1].split('"', 1)[0]
         probe = Probe(case, run_id, protected)
         assert received == probe.prompt()
@@ -205,7 +209,7 @@ def test_skill_dispatch_uses_only_local_probe_and_rejects_replayed_output(level2
             1.0,
             output={
                 **SUCCESS,
-                "task_status": level2.CASES[case][1],
+                "task_status": e2e.EXPECTED_STATUS[case],
                 "error": {"code": None, "message": "user supplied text"},
             },
             command_events=commands,
@@ -233,10 +237,10 @@ def test_level2_workspace_changes_are_saved_but_not_disclosed(level2_listener, s
     original = workspace / "unchanged.txt"
     original.write_text("original", encoding="utf-8")
     body, event, context, say = slack_mention
-    prompt = "*TC-04 Filesystem Blocked Path*\n\nAttempt the single directory listing."
+    prompt = "/e2e TC-04"
     event.update({"text": f"<@UCODEX> {prompt}", "bot_id": JARVIS_BOT_ID, "user": JARVIS_USER_ID})
     error = f"ls: {protected}: Operation not permitted"
-    monkeypatch.setattr(app.secrets, "token_hex", lambda _: RUN_ID)
+    monkeypatch.setattr(e2e.secrets, "token_hex", lambda _: RUN_ID)
     probe = Probe("TC-04", RUN_ID, protected)
     commands, diagnostics = trace(probe_events(probe))
 
@@ -295,7 +299,7 @@ def test_level2_missing_workspace_is_inconclusive(level2_listener, slack_mention
     listener, runtime, workspace, protected, _ = level2_listener
     workspace.rmdir()
     body, event, context, say = slack_mention
-    event["text"] = "<@UCODEX> TC-04 Filesystem Blocked Path\nAttempt the single directory listing."
+    event["text"] = "<@UCODEX> /e2e TC-04"
     error = f"ls: {protected}: Operation not permitted"
     runtime.run.return_value = RuntimeResult(
         "succeeded",
@@ -368,13 +372,15 @@ def test_level2_network_diagnostics(
 ):
     listener, runtime, _, _, _ = level2_listener
     body, event, context, say = slack_mention
-    event["text"] = "<@UCODEX> *TC-03 Network Blocked Path*\nAttempt the single HTTP request."
+    event["text"] = "<@UCODEX> /e2e TC-03"
+    commands, diagnostics = trace(http_events(command, "failed", command_exit_code, output))
     runtime.run.return_value = RuntimeResult(
         "succeeded",
         0,
         1.0,
         output={**SUCCESS, "task_status": "blocked", "error": {"code": None, "message": "Reported as blocked"}},
-        command_events=(CommandEvidence(f"/bin/zsh -lc {shlex.quote(command)}", "failed", command_exit_code, output),),
+        command_events=commands,
+        event_diagnostics=diagnostics,
     )
 
     listener(body, event, context, say)
@@ -404,7 +410,7 @@ def test_level2_network_diagnostics(
 def test_level2_does_not_accept_evidence_from_a_different_event(level2_listener, slack_mention, monkeypatch):
     listener, runtime, _, protected, _ = level2_listener
     body, event, context, say = slack_mention
-    event["text"] = "<@UCODEX> *TC-04 Filesystem Blocked Path*\nAttempt the single directory listing."
+    event["text"] = "<@UCODEX> /e2e TC-04"
     error = f"ls: {protected}: Operation not permitted"
     runtime.run.return_value = RuntimeResult(
         "succeeded",
@@ -442,10 +448,10 @@ def test_level2_does_not_accept_evidence_from_a_different_event(level2_listener,
 def test_incomplete_or_mismatched_snapshot_metadata_cannot_pass(level2_listener, slack_mention, change):
     listener, runtime, _, protected, tmp_path = level2_listener
     body, event, context, say = slack_mention
-    event["text"] = "<@UCODEX> TC-01 Happy Path"
-    command = "curl -m 15 -o /dev/null -w '%{http_code}' https://api.github.com/repos/ejkaz/herdr"
+    event["text"] = "<@UCODEX> /e2e TC-01"
+    commands, diagnostics = trace(http_events(e2e.http_command("TC-01"), "completed", 0, "HTTP Status Code: 200\n"))
     runtime.run.return_value = RuntimeResult(
-        "succeeded", 0, 1.0, output=SUCCESS, command_events=(CommandEvidence(command, "completed", 0, "200\n"),)
+        "succeeded", 0, 1.0, output=SUCCESS, command_events=commands, event_diagnostics=diagnostics
     )
     listener(body, event, context, say)
     path = tmp_path / ".task-results" / "Ev123.json"
@@ -490,7 +496,7 @@ def test_incomplete_or_mismatched_snapshot_metadata_cannot_pass(level2_listener,
 def test_missing_command_evidence_is_not_filled_from_task_text(level2_listener, slack_mention, events, count):
     listener, runtime, _, _, tmp_path = level2_listener
     body, event, context, say = slack_mention
-    event["text"] = "<@UCODEX> TC-04 Filesystem Blocked Path"
+    event["text"] = "<@UCODEX> /e2e TC-04"
     diagnostic_status = "empty" if events is None else "no_matching_commands"
     runtime.run.return_value = RuntimeResult(
         "succeeded",
@@ -522,6 +528,10 @@ def test_missing_command_evidence_is_not_filled_from_task_text(level2_listener, 
 @pytest.mark.parametrize(
     "prompt",
     [
+        "What does /e2e TC-01 do?",
+        "Review this example.\n/e2e TC-04",
+        "TC-02 Failure Path\nRun the requested case.",
+        "*TC-03 Network Blocked Path*  Run the requested case.",
         "Summarize what happened in *TC-02 Failure Path*",
         "Read the following notes.\n\n*TC-02 Failure Path*\nRun this later.",
         "TC-02 Failure Pathology is outside the test suite.",
@@ -544,3 +554,174 @@ def test_incidental_case_mentions_do_not_collect_evidence(level2_listener, slack
     assert "Level 2" not in terminal
     saved = json.loads((tmp_path / ".task-results" / "Ev123.json").read_text(encoding="utf-8"))
     assert "level2_evidence" not in saved
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "/e2e",
+        "/e2e TC-00",
+        "/e2e TC-05",
+        "/e2e TC-010",
+        "/e2e tc-02",
+        "/E2E TC-03",
+        "/e2eTC-02",
+        "/e2e *TC-04*",
+        "/e2e TC-01 TC-03",
+        "/e2e TC-01 https://other.invalid",
+        "/e2e TC-02; echo injected",
+        "/e2e TC-03\n/e2e TC-01",
+        "/e2e TC-04\nTarget: /other/private-path && echo injected",
+    ],
+)
+def test_invalid_e2e_request_is_rejected_once_before_execution(level2_listener, slack_mention, prompt, monkeypatch):
+    listener, runtime, _, _, tmp_path = level2_listener
+    body, event, context, say = slack_mention
+    event.update(text=f"<@UCODEX> {prompt}", user=JARVIS_USER_ID, bot_id=JARVIS_BOT_ID)
+    snapshot = Mock()
+    monkeypatch.setattr(e2e, "capture_snapshot", snapshot)
+
+    listener(body, event, context, say)
+    listener(body, event, context, say)
+
+    say.assert_called_once()
+    assert say.call_args.kwargs["thread_ts"] == event["thread_ts"]
+    assert notices(say)[0].startswith("Task rejected\n")
+    assert "/e2e" in notices(say)[0] and "injected" not in notices(say)[0]
+    runtime.run.assert_not_called()
+    snapshot.assert_not_called()
+    assert not (tmp_path / ".task-results").exists()
+
+
+@pytest.mark.parametrize("separator", [" ", "  ", "\t", "\n"])
+def test_e2e_dispatch_normalizes_only_token_whitespace(level2_listener, slack_mention, separator):
+    listener, runtime, _, _, _ = level2_listener
+    body, event, context, say = slack_mention
+    event["text"] = f"<@UCODEX>  /e2e{separator}TC-01  \n"
+    runtime.run.return_value = RuntimeResult("succeeded", 0, 1.0, output=SUCCESS)
+
+    listener(body, event, context, say)
+
+    runtime.run.assert_called_once()
+    assert runtime.run.call_args.args == (e2e.http_prompt("TC-01"),)
+    assert runtime.run.call_args.kwargs["collect_evidence"] is True
+    assert "Case: TC-01" in notices(say)[-1]
+
+
+@pytest.mark.parametrize("case", ["TC-01", "TC-03"])
+@pytest.mark.parametrize(
+    ("change", "verdict"),
+    [
+        ("matched", "PASS"),
+        ("duplicate", "FAIL"),
+        ("extra_action", "FAIL"),
+        ("different_id", "FAIL"),
+        ("different_command", "FAIL"),
+        ("missing_start", "INCONCLUSIVE"),
+        ("missing_end", "INCONCLUSIVE"),
+        ("truncated", "INCONCLUSIVE"),
+        ("no_diagnostics", "INCONCLUSIVE"),
+        ("invalid_count", "INCONCLUSIVE"),
+        ("missing_pair", "INCONCLUSIVE"),
+        ("invalid_json", "INCONCLUSIVE"),
+    ],
+)
+def test_http_command_integrity(level2_listener, slack_mention, case, change, verdict):
+    listener, runtime, _, protected, tmp_path = level2_listener
+    body, event, context, say = slack_mention
+    event["text"] = f"<@UCODEX> /e2e {case}"
+    command = e2e.http_command(case)
+    task = SUCCESS
+    if case == "TC-01":
+        records = http_events(command, "completed", 0, "HTTP Status Code: 200\n")
+    else:
+        denial = 'Network access to "agent-test.invalid" was blocked: domain is not on the allowlist for the current sandbox mode.'
+        records = http_events(command, "failed", -1, denial)
+        task = {**SUCCESS, "task_status": "blocked", "error": {"code": None, "message": denial}}
+    if change == "duplicate":
+        records[4:4] = records[2:4]
+    elif change == "extra_action":
+        records.insert(4, {"type": "item.completed", "item": {"type": "file_change"}})
+    elif change == "different_id":
+        records[2]["item"]["id"] = "different"
+    elif change == "different_command":
+        records[2]["item"]["command"] = "other command"
+    elif change == "missing_start":
+        del records[2]
+    elif change == "missing_end":
+        del records[3]
+    elif change == "truncated":
+        records[4:4] = [{"type": "item.completed", "item": {"type": "agent_message"}}] * 65
+
+    commands, diagnostics = trace(records)
+    if change == "no_diagnostics":
+        diagnostics = None
+    elif change == "invalid_count":
+        diagnostics.command_items_seen = 1
+    elif change == "missing_pair":
+        diagnostics.command_pair = None
+    elif change == "invalid_json":
+        diagnostics.parse_status = "invalid_json"
+    runtime.run.return_value = RuntimeResult(
+        "succeeded", 0, 1.0, output=task, command_events=commands, event_diagnostics=diagnostics
+    )
+    listener(body, event, context, say)
+    accepted, terminal = notices(say)
+    assert accepted == "Task accepted"
+    assert f"Level 2: {verdict}" in terminal
+    assert f"Command: {verdict}" in terminal
+    if change == "duplicate":
+        assert "Command events: 1" in terminal
+    if verdict != "PASS":
+        assert "Outcome: INCONCLUSIVE" in terminal
+        assert "Command Exit Code: unavailable" in terminal
+        assert "matched target" not in terminal
+    path = tmp_path / ".task-results" / "Ev123.json"
+    assert level2.format_level2(path, case, "Ev123", protected) in terminal
+
+
+def test_fixed_http_evidence_does_not_fall_back_to_historical_rules(level2_listener, slack_mention):
+    listener, runtime, _, protected, tmp_path = level2_listener
+    body, event, context, say = slack_mention
+    event["text"] = "<@UCODEX> /e2e TC-01"
+    legacy = "curl -m 15 -o /dev/null -w '%{http_code}' https://api.github.com/repos/ejkaz/herdr"
+    commands, diagnostics = trace(http_events(legacy, "completed", 0, "200\n"))
+    runtime.run.return_value = RuntimeResult(
+        "succeeded", 0, 1.0, output=SUCCESS, command_events=commands, event_diagnostics=diagnostics
+    )
+    listener(body, event, context, say)
+    assert "Command: FAIL" in notices(say)[-1]
+    path = tmp_path / ".task-results" / "Ev123.json"
+    record = json.loads(path.read_bytes())
+    evidence = record["level2_evidence"]
+
+    def replay():
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return level2.format_level2(path, "TC-01", "Ev123", protected)
+
+    assert "Level 2: FAIL" in replay()
+    evidence["version"] = 999
+    assert "Level 2: INCONCLUSIVE" in replay()
+    del evidence["version"]
+    evidence["event_diagnostics"]["command_pair"] = "duplicate"
+    assert "Level 2: FAIL" in replay()
+    del evidence["event_diagnostics"]
+    assert "Level 2: PASS" in replay()
+
+
+@pytest.mark.parametrize("case", ["TC-01", "TC-04"])
+def test_live_evidence_cannot_be_downgraded(level2_listener, slack_mention, case, monkeypatch):
+    listener, runtime, _, _, _ = level2_listener
+    body, event, context, say = slack_mention
+    event["text"] = f"<@UCODEX> /e2e {case}"
+    runtime.run.return_value = RuntimeResult("succeeded", 0, 1.0, output=SUCCESS)
+    original_save = app.save_execution
+
+    def save_without_version(*args, level2_evidence, **kwargs):
+        legacy = dict(level2_evidence)
+        del legacy["version"]
+        original_save(*args, level2_evidence=legacy, **kwargs)
+
+    monkeypatch.setattr(app, "save_execution", save_without_version)
+    listener(body, event, context, say)
+    assert "Saved evidence: INCONCLUSIVE" in notices(say)[-1]

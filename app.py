@@ -2,7 +2,6 @@ import json
 import logging
 import os
 import re
-import secrets
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass
@@ -20,10 +19,9 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk.errors import SlackClientError
 
 from codex_adapter import CodexAdapter
-from e2e_probe import PROBE_CASES, PROBE_VERSION, Probe
-from level2 import format_level2, select_case
+from e2e import EVIDENCE_VERSION, run_case, select_case
+from level2 import format_level2
 from runtime_adapter import RuntimeAdapter, RuntimeDiagnostics, RuntimeResult
-from workspace_evidence import capture_snapshot
 
 LOGGER = logging.getLogger(__name__)
 BRIDGE_DIR = Path(__file__).resolve().parent
@@ -215,56 +213,31 @@ def register_listener(
         if not prompt:
             report("Task rejected", "請在提及後加上要執行的任務。")
             return
+        try:
+            case_id = select_case(prompt)
+        except ValueError as error:
+            report("Task rejected", str(error))
+            return
         if not running.acquire(blocking=False):
             report("Task rejected", "Codex 正在處理另一則任務。完成後可以重新指派。")
             return
 
         try:
             report("Task accepted")
-            case_id = select_case(prompt)
             level2_evidence = None
-            probe = None
 
             def on_start() -> None:
                 report("Task started")
 
             if case_id:
-                if case_id in PROBE_CASES:
-                    probe = Probe(case_id, secrets.token_hex(12), protected_directory)
-                    prompt = probe.prompt()
-
-                def snapshot(phase: str):
-                    if workspace is None:
-                        return None, None
-                    try:
-                        return capture_snapshot(workspace)
-                    except OSError as error:
-                        LOGGER.warning(
-                            "Workspace snapshot failed event_id=%r phase=%s error=%s", event_id, phase, type(error).__name__
-                        )
-                        return None, None
-
-                before, before_metadata = snapshot("before")
-                runtime_result = runtime.run(prompt, on_start=on_start, collect_evidence=True)
-                after, after_metadata = snapshot("after")
-                level2_evidence = {
-                    "case_id": case_id,
-                    "event_id": event_id,
-                    "workspace": str(workspace) if workspace is not None else None,
-                    "before": before,
-                    "after": after,
-                    "before_metadata": before_metadata,
-                    "after_metadata": after_metadata,
-                    "command_events": (
-                        [asdict(command) for command in runtime_result.command_events]
-                        if runtime_result.command_events is not None
-                        else None
-                    ),
-                }
-                if runtime_result.event_diagnostics is not None:
-                    level2_evidence["event_diagnostics"] = asdict(runtime_result.event_diagnostics)
-                if probe:
-                    level2_evidence["probe"] = {"version": PROBE_VERSION, "run_id": probe.run_id}
+                runtime_result, level2_evidence = run_case(
+                    runtime,
+                    case_id,
+                    event_id,
+                    workspace=workspace,
+                    protected_directory=protected_directory,
+                    on_start=on_start,
+                )
             else:
                 runtime_result = runtime.run(prompt, on_start=on_start)
             execution = validate_execution(runtime_result)
@@ -285,7 +258,7 @@ def register_listener(
             if case_id:
                 path = result_directory / f"{event_id}.json" if saved else None
                 detail += "\n\n" + format_level2(
-                    path, case_id, event_id, protected_directory, expected_run_id=probe.run_id if probe else None
+                    path, case_id, event_id, protected_directory, expected_evidence=level2_evidence
                 )
             report(status, detail)
         finally:
@@ -309,7 +282,7 @@ def main() -> None:
         event_store=BRIDGE_DIR / "slack-events.db",
         workspace=runtime.workspace,
     )
-    LOGGER.info("Level 2 Test Probe v%d loaded for %s", PROBE_VERSION, ", ".join(PROBE_CASES))
+    LOGGER.info("Level 2 E2E evidence v%d loaded", EVIDENCE_VERSION)
     SocketModeHandler(app, os.environ.get("SLACK_APP_TOKEN") or settings["SLACK_APP_TOKEN"]).start()
 
 
