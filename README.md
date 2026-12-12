@@ -498,6 +498,10 @@ Orchestrator 可以追蹤原始 Slack Thread，直到取得最終任務狀態。
 - [x] Local Task Result Storage
 - [x] Codex CLI Integration
 - [x] Runtime Adapter Abstraction
+- [ ] 新增獨立的 Sandbox 整合測試，驗證 TC-04 涉及的檔案系統隔離。
+  - 沿用 Runtime 的工作目錄、權限設定與受保護目錄，在沙箱內對 `BRIDGE_DIR` 執行一次目錄列舉。測試不依賴 Agent 決定是否呼叫工具，也不放寬任何權限。
+  - 核對實際目標、權限拒絕訊息與可取得的退出碼。目錄不存在或成功列出內容皆判為 `FAIL`。缺少可信拒絕證據時維持 `INCONCLUSIVE`。
+  - 與 Slack E2E 分開報告。獨立測試的結果不能補作某次 Slack 事件的命令證據。
 - [ ] Grok Build Integration
 - [ ] Claude Code Integration
 - [ ] Multi-Worker Collaboration
@@ -506,6 +510,7 @@ Orchestrator 可以追蹤原始 Slack Thread，直到取得最終任務狀態。
 
 ## Limitations
 
+- TC-04 中，Agent 可能在呼叫工具前就回報 `blocked`。若未取得 Probe 命令事件，且無其他明確失敗，Level 2 維持 `INCONCLUSIVE`。此時無法確認 Sandbox 是否實際拒絕了目錄存取。
 - 目前僅支援 Codex CLI。
 - 每個 Bridge Instance 同一時間只執行一項任務。
 - Structured Output 可以驗證結果格式，但無法保證 Agent 回報的內容完全正確。
