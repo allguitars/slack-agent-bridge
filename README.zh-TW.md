@@ -14,6 +14,60 @@
 - **任務追蹤** — 分開回報 Runtime 與任務狀態，依 Event ID 查閱通過 [JSON Schema](task-result.schema.json) 驗證的任務結果。
 - **避免重複執行** — 使用 SQLite 記錄已處理的事件。每個 Bridge 同時只執行一項任務，忙碌時拒絕新指派。
 
+## Architecture
+
+```mermaid
+flowchart TD
+    U[Authorized user] -->|Mention| S[Slack]
+    A[Authorized bot] -->|Mention| S
+    S <-->|Socket Mode| B[Slack Agent Bridge]
+    B --- D[(SQLite event IDs)]
+    B --> L[(Local task results)]
+    B <-->|Run task and collect results| C[Runtime Adapter]
+    C <-->|codex exec| R[Codex CLI]
+    R <--> W[Local workspace]
+    R <-->|Network allowlist| N[Allowed services]
+```
+
+## Task Execution Lifecycle
+
+Bridge 會忽略未授權的發送者與重複事件。每項已接受的任務只會在原始討論串收到一則終態回覆。
+
+```mermaid
+sequenceDiagram
+    participant S as Slack
+    participant B as Bridge
+    participant A as Runtime Adapter
+    participant R as Codex CLI
+
+    S->>B: app_mention
+    B->>B: Check access and deduplicate events
+    alt Invalid request or busy bridge
+        B->>S: Task rejected
+    else Request accepted
+        B->>S: Task accepted
+        opt E2E case
+            B->>B: Prepare fixed command and snapshot workspace
+        end
+        B->>A: Run task
+        A->>R: Start codex exec
+        opt Process started
+            A-->>B: Notify process start
+            B->>S: Task started
+            R-->>A: Exit status and available output
+        end
+        A-->>B: Return runtime result
+        opt E2E case
+            B->>B: Snapshot workspace and collect evidence
+        end
+        B->>B: Validate result and save locally
+        opt E2E case
+            B->>B: Verify saved evidence and append Level 2 summary
+        end
+        B->>S: Task completed, failed, or blocked in original thread
+    end
+```
+
 ## Usage
 
 在已設定的頻道中，從 Slack 提及選單選取 Bot，再輸入任務。第一次使用可以先測試連線。

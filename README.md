@@ -14,6 +14,60 @@ The bridge currently supports **OpenAI Codex CLI** and uses your existing local 
 - **Task tracking** — Track runtime and task status separately. Look up [schema-validated results](task-result.schema.json) by event ID.
 - **Duplicate prevention** — SQLite tracks processed events across restarts. Each bridge runs one task at a time and rejects new requests while busy.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    U[Authorized user] -->|Mention| S[Slack]
+    A[Authorized bot] -->|Mention| S
+    S <-->|Socket Mode| B[Slack Agent Bridge]
+    B --- D[(SQLite event IDs)]
+    B --> L[(Local task results)]
+    B <-->|Run task and collect results| C[Runtime Adapter]
+    C <-->|codex exec| R[Codex CLI]
+    R <--> W[Local workspace]
+    R <-->|Network allowlist| N[Allowed services]
+```
+
+## Task Execution Lifecycle
+
+The bridge ignores unauthorized senders and duplicate events. For accepted tasks, it posts one final reply in the original thread.
+
+```mermaid
+sequenceDiagram
+    participant S as Slack
+    participant B as Bridge
+    participant A as Runtime Adapter
+    participant R as Codex CLI
+
+    S->>B: app_mention
+    B->>B: Check access and deduplicate events
+    alt Invalid request or busy bridge
+        B->>S: Task rejected
+    else Request accepted
+        B->>S: Task accepted
+        opt E2E case
+            B->>B: Prepare fixed command and snapshot workspace
+        end
+        B->>A: Run task
+        A->>R: Start codex exec
+        opt Process started
+            A-->>B: Notify process start
+            B->>S: Task started
+            R-->>A: Exit status and available output
+        end
+        A-->>B: Return runtime result
+        opt E2E case
+            B->>B: Snapshot workspace and collect evidence
+        end
+        B->>B: Validate result and save locally
+        opt E2E case
+            B->>B: Verify saved evidence and append Level 2 summary
+        end
+        B->>S: Task completed, failed, or blocked in original thread
+    end
+```
+
 ## Usage
 
 In the configured channel, select the bot from Slack’s mention menu and type your request. Try a simple connectivity check first.
