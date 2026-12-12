@@ -2,18 +2,13 @@ import json
 import logging
 import os
 import re
-import shutil
-import signal
 import sqlite3
-import subprocess
-from collections.abc import Callable
-from contextlib import closing, suppress
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from html import escape, unescape
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile
 from threading import Lock
-from time import monotonic
 from typing import TypedDict, cast
 
 from dotenv import dotenv_values
@@ -23,22 +18,13 @@ from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk.errors import SlackClientError
 
+from codex_adapter import CodexAdapter
+from runtime_adapter import RuntimeAdapter, RuntimeResult
+
 LOGGER = logging.getLogger(__name__)
 BRIDGE_DIR = Path(__file__).resolve().parent
-CODEX_TIMEOUT_SECONDS = 120
 TASK_RESULT_SCHEMA = BRIDGE_DIR / "task-result.schema.json"
 TASK_RESULT_VALIDATOR = Draft202012Validator(json.loads(TASK_RESULT_SCHEMA.read_text(encoding="utf-8")))
-RUNTIME_INSTRUCTIONS = (
-    "Focus on the assigned task. Set task_status from the observed execution outcome. "
-    "Use completed only if every requested part succeeded. Use failed for an execution failure and blocked "
-    "if a missing prerequisite or approval prevents completion. For partial work, explain what was and was "
-    "not completed and use failed or blocked. Do not fabricate results, error messages, or artifacts. "
-    "Preserve the observed error message and code when available; use null for an unknown code. "
-    "Return the full result, including multiline output, in result. List only actual artifacts using absolute paths. "
-    "If completed, set error to null; if failed or blocked, provide error. "
-    "Do not use Slack tools or any other means to send Slack messages. "
-    "The Python Bridge saves your structured result locally and posts only status to Slack."
-)
 
 
 class TaskError(TypedDict):
@@ -63,21 +49,7 @@ class ExecutionResult:
     detail: str | None = None
 
 
-def read_task_result(result_path: Path) -> TaskResult:
-    try:
-        output = result_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise ValueError("Codex CLI 沒有產生結構化結果。") from None
-    except UnicodeError:
-        raise ValueError("Codex CLI 的結果並非有效的 UTF-8 JSON。") from None
-    except OSError:
-        raise ValueError("無法讀取 Codex CLI 的結果檔。") from None
-    if not output.strip():
-        raise ValueError("Codex CLI 的結構化結果為空。")
-    try:
-        task = json.loads(output)
-    except (ValueError, RecursionError):
-        raise ValueError("Codex CLI 的結果並非有效的 JSON。") from None
+def validate_task_result(task: object) -> TaskResult:
     try:
         TASK_RESULT_VALIDATOR.validate(task)
     except ValidationError as error:
@@ -94,115 +66,15 @@ def read_task_result(result_path: Path) -> TaskResult:
     return cast(TaskResult, task)
 
 
-def network_domains(value: str) -> dict[str, str]:
-    domains = {}
-    for entry in value.split(","):
-        host = entry.strip().lower()
-        if not host:
-            continue
-        if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host):
-            raise ValueError("CODEX_NETWORK_ALLOWED_HOSTS must contain exact DNS names.")
-        domains[host] = "allow"
-    return domains
-
-
-def run_codex(
-    executable: str, workspace: Path, prompt: str, *, on_start: Callable[[], None], domains: dict[str, str] | None = None
-) -> ExecutionResult:
-    child_env = {
-        key: os.environ[key]
-        for key in ("HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "CODEX_HOME")
-        if key in os.environ
-    }
-    codex_home = Path(child_env.get("CODEX_HOME", str(Path.home() / ".codex"))).resolve()
-    protected_paths = (BRIDGE_DIR, Path.home() / ".slack", codex_home / "auth.json")
-    denied = ",".join(f'{json.dumps(str(path), ensure_ascii=False)}="deny"' for path in protected_paths)
-    permissions = '{":tmpdir"="read",":slash_tmp"="read",":workspace_roots"={"."="write"},' + denied + "}"
-    domain_rules = ",".join(f'{json.dumps(host)}="allow"' for host in (domains or {}))
-    network_enabled = "true" if domains else "false"
-    started_at = monotonic()
-    try:
-        with TemporaryDirectory(prefix="codex-task-result-", dir="/tmp") as directory:
-            result_path = Path(directory).resolve() / "result.json"
-            command = [
-                executable,
-                "--ask-for-approval",
-                "never",
-                "exec",
-                "--skip-git-repo-check",
-                "--ignore-user-config",
-                "--ephemeral",
-                "--disable",
-                "plugins",
-                "--disable",
-                "hooks",
-                "--color",
-                "never",
-                "-c",
-                'web_search="disabled"',
-                "-c",
-                "mcp_servers={}",
-                "-c",
-                'default_permissions="slack-workspace"',
-                "-c",
-                'permissions.slack-workspace.extends=":workspace"',
-                "-c",
-                f"permissions.slack-workspace.filesystem={permissions}",
-                "-c",
-                f"permissions.slack-workspace.network.enabled={network_enabled}",
-                "-c",
-                "features.network_proxy=true",
-                "-c",
-                "permissions.slack-workspace.network.allow_local_binding=false",
-                "-c",
-                "permissions.slack-workspace.network.enable_socks5=false",
-                "-c",
-                f"permissions.slack-workspace.network.domains={{{domain_rules}}}",
-                "-c",
-                f"developer_instructions={json.dumps(RUNTIME_INSTRUCTIONS, ensure_ascii=False)}",
-                "--output-schema",
-                str(TASK_RESULT_SCHEMA),
-                "--output-last-message",
-                str(result_path),
-                "-",
-            ]
-            with subprocess.Popen(
-                command,
-                cwd=workspace,
-                env=child_env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                encoding="utf-8",
-                start_new_session=True,
-            ) as process:
-                on_start()
-                try:
-                    process.communicate(prompt, timeout=CODEX_TIMEOUT_SECONDS)
-                except (subprocess.TimeoutExpired, OSError) as error:
-                    with suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-                    if isinstance(error, subprocess.TimeoutExpired):
-                        status, detail = "timed_out", f"Codex 執行超過 {CODEX_TIMEOUT_SECONDS} 秒，已停止。"
-                    else:
-                        status, detail = "failed", f"與 Codex 程序通訊失敗（{type(error).__name__}）。"
-                    return ExecutionResult(status, process.returncode, monotonic() - started_at, detail=detail)
-
-            elapsed = monotonic() - started_at
-            if process.returncode != 0:
-                return ExecutionResult(
-                    "failed", process.returncode, elapsed, detail=f"Codex CLI 結束，狀態碼 {process.returncode}。"
-                )
-            try:
-                task = read_task_result(result_path)
-            except ValueError as error:
-                return ExecutionResult("succeeded", 0, elapsed, detail=str(error))
-            return ExecutionResult("succeeded", 0, elapsed, task=task)
-    except OSError as error:
-        return ExecutionResult(
-            "start_failed", None, monotonic() - started_at, detail=f"Codex Runtime 無法啟動（{type(error).__name__}）。"
-        )
+def validate_execution(runtime_result: RuntimeResult) -> ExecutionResult:
+    task = None
+    detail = runtime_result.detail
+    if runtime_result.runtime_status == "succeeded" and runtime_result.exit_code == 0 and detail is None:
+        try:
+            task = validate_task_result(runtime_result.output)
+        except ValueError as error:
+            detail = str(error)
+    return ExecutionResult(runtime_result.runtime_status, runtime_result.exit_code, runtime_result.elapsed, task, detail)
 
 
 def format_execution(execution: ExecutionResult, event_id: str, *, saved: bool) -> tuple[str, str]:
@@ -247,10 +119,8 @@ def register_listener(
     channel_id: str,
     user_id: str,
     allowed_bots: dict[str, str],
-    executable: str,
-    workspace: Path,
+    runtime: RuntimeAdapter,
     event_store: Path,
-    domains: dict[str, str] | None = None,
 ) -> None:
     with closing(sqlite3.connect(event_store)) as database, database:
         database.execute("CREATE TABLE IF NOT EXISTS slack_events (event_id TEXT PRIMARY KEY)")
@@ -333,7 +203,8 @@ def register_listener(
 
         try:
             report("Task accepted")
-            execution = run_codex(executable, workspace, prompt, on_start=lambda: report("Task started"), domains=domains)
+            runtime_result = runtime.run(prompt, on_start=lambda: report("Task started"))
+            execution = validate_execution(runtime_result)
             saved = True
             try:
                 save_execution(event_store.parent / ".task-results", event_id, execution)
@@ -349,19 +220,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     file_settings = dotenv_values(BRIDGE_DIR / ".env", interpolate=False)
     settings = {**os.environ, **{key: value for key, value in file_settings.items() if value is not None}}
-    workspace = Path(settings["CODEX_WORKSPACE"]).expanduser().resolve(strict=True)
-    if not workspace.is_dir():
-        raise SystemExit("CODEX_WORKSPACE must be an existing directory")
-    if workspace in (BRIDGE_DIR, *BRIDGE_DIR.parents) or workspace.is_relative_to(BRIDGE_DIR):
-        raise SystemExit("CODEX_WORKSPACE must be a dedicated directory outside the Bot repository and its parents")
-    try:
-        domains = network_domains(settings.get("CODEX_NETWORK_ALLOWED_HOSTS", ""))
-    except ValueError as error:
-        raise SystemExit(str(error)) from None
-
-    executable = shutil.which(settings.get("CODEX_BIN", "codex"))
-    if not executable:
-        raise SystemExit("Codex CLI was not found in PATH")
+    runtime = CodexAdapter.from_settings(settings, bridge_dir=BRIDGE_DIR, schema_path=TASK_RESULT_SCHEMA)
 
     app = App(token=os.environ.get("SLACK_BOT_TOKEN") or settings["SLACK_BOT_TOKEN"])
     register_listener(
@@ -370,10 +229,8 @@ def main() -> None:
         channel_id=settings["SLACK_CHANNEL_ID"],
         user_id=settings["SLACK_ALLOWED_USER_ID"],
         allowed_bots={settings["SLACK_ALLOWED_BOT_ID"]: settings["SLACK_ALLOWED_BOT_USER_ID"]},
-        executable=str(Path(executable).absolute()),
-        workspace=workspace,
+        runtime=runtime,
         event_store=BRIDGE_DIR / "slack-events.db",
-        domains=domains,
     )
     SocketModeHandler(app, os.environ.get("SLACK_APP_TOKEN") or settings["SLACK_APP_TOKEN"]).start()
 

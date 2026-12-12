@@ -29,7 +29,7 @@ Slack Agent Bridge 是一個連接 Slack 與本地 AI Agent Runtime 的輕量級
 | Claude Code          | Anthropic | Planned   |
 | Other Agent Runtimes | —         | Future    |
 
-目前的實作以 Codex CLI 為基礎。未來將逐步分離通用 Bridge 邏輯與 Runtime-specific Implementation，以支援不同的 AI Agent。
+目前 Bridge 採用 Codex Adapter 接入 Codex CLI。其他 Runtime 可透過同一個 Adapter 介面接入，並共用上層的 Slack 任務流程。
 
 ## Architecture
 
@@ -44,13 +44,14 @@ flowchart TD
 
     B --- D[SQLite Event Deduplication]
 
-    B <-->|Task Execution| R[Agent Runtime]
+    B <-->|Task Execution| C[Runtime Adapter]
+    C <--> R[Agent Runtime]
 
     R <--> W[Local Workspace]
     R <--> E[Allowed External Services]
 
     R --> T[Structured Task Result]
-    T --> B
+    T --> C
 
     B --> L[Local Task Result Storage]
 ```
@@ -61,6 +62,7 @@ flowchart TD
 | ------------------------- | -------------------------------------- |
 | Slack                     | Agent 通訊、任務委派及執行狀態觀測     |
 | Slack Agent Bridge        | 事件接收、身分驗證、任務管理及結果回報 |
+| Runtime Adapter           | 將任務交給特定 Runtime，擷取程序狀態與未驗證的結果 |
 | Agent Runtime             | 實際執行被指派的任務                   |
 | Local Workspace           | 任務執行、檔案操作及 Artifact 產出     |
 | SQLite                    | Slack Event 持久化去重                 |
@@ -76,6 +78,7 @@ sequenceDiagram
     participant U as Human or Agent
     participant S as Slack
     participant B as Slack Agent Bridge
+    participant C as Runtime Adapter
     participant R as Agent Runtime
     participant W as Local Workspace
 
@@ -83,10 +86,13 @@ sequenceDiagram
     S->>B: app_mention event
     B->>B: Authorization and event deduplication
     B->>S: Task accepted
-    B->>R: Start Agent Runtime
+    B->>C: Run task
+    C->>R: Start Agent Runtime
+    C-->>B: Notify process start
     B->>S: Task started
     R->>W: Execute task
-    R-->>B: Structured Task Result
+    R-->>C: Structured Task Result
+    C-->>B: Runtime outcome and decoded output
     B->>B: Validate and persist result
     B->>S: Final task status
 ```
@@ -202,7 +208,7 @@ Slack Agent Bridge 採用受控的任務執行環境，避免 Agent 取得不必
 
 任務執行目錄必須與 Bridge 專案目錄分離。
 
-Bridge 不允許將以下目錄指定為任務工作目錄：
+Codex Adapter 不允許將以下目錄指定為任務工作目錄：
 
 - Bridge Repository 本身。
 - Bridge Repository 的子目錄。
@@ -349,9 +355,11 @@ App Token 必須具備 `connections:write` 權限。
 
 ## Codex Runtime Integration
 
-目前的 Runtime Implementation 使用 Codex CLI 的 Headless Execution Mode。
+- [`runtime_adapter.py`](runtime_adapter.py) 定義 `RuntimeAdapter.run(prompt, *, on_start) -> RuntimeResult`。Adapter 在程序啟動後呼叫 `on_start`，回傳程序狀態、退出碼、耗時、解碼後的輸出，以及讀取或執行失敗的詳情。
+- [`codex_adapter.py`](codex_adapter.py) 讀取 Codex 專屬設定，套用既有沙箱與網路限制，啟動 Codex CLI，並讀取和清理暫存輸出。
+- [`app.py`](app.py) 啟動時建立 Codex Adapter。Bridge 透過共用介面執行任務，再驗證 JSON Schema 和欄位一致性、保存結果，並回報 Slack 狀態。
 
-Bridge 透過 `developer_instructions` 傳入任務執行及結果回報規則，Slack 任務文字則單獨透過標準輸入傳入 Codex。
+Codex Adapter 透過 `developer_instructions` 傳入任務執行及結果回報規則，Slack 任務文字則單獨透過標準輸入傳入 Codex。
 
 結構化輸出使用 Codex CLI 原生機制：
 
@@ -360,7 +368,7 @@ Bridge 透過 `developer_instructions` 傳入任務執行及結果回報規則�
 
 每次執行使用獨立的暫存結果檔案。
 
-CLI 結束後，Bridge 讀取並驗證 JSON，再保存正式任務結果並清理暫存檔。
+CLI 結束後，Adapter 讀取並解析 JSON，隨後清理暫存檔。Bridge 驗證輸出後保存正式任務結果。
 
 CLI 程序負責寫入結構化結果檔案，沙箱內的命令仍依既有檔案系統權限執行。
 
@@ -431,7 +439,7 @@ Orchestrator 可以追蹤原始 Slack Thread，直到取得最終任務狀態。
 - [x] Persistent Event Deduplication
 - [x] Local Task Result Storage
 - [x] Codex CLI Integration
-- [ ] Runtime Adapter Abstraction
+- [x] Runtime Adapter Abstraction
 - [ ] Grok Build Integration
 - [ ] Claude Code Integration
 - [ ] Multi-Worker Collaboration

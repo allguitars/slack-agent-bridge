@@ -8,6 +8,9 @@ from unittest.mock import Mock
 import pytest
 
 import app
+import codex_adapter
+from codex_adapter import CodexAdapter
+from runtime_adapter import RuntimeAdapter, RuntimeResult
 
 WORKSPACE = Path("/workspace")
 JARVIS_BOT_ID = "B0123456789"
@@ -25,7 +28,7 @@ SUCCESS = {
 
 @pytest.fixture
 def make_listener(tmp_path):
-    def register():
+    def register(runtime):
         bolt = Mock()
         app.register_listener(
             bolt,
@@ -33,8 +36,7 @@ def make_listener(tmp_path):
             channel_id="CCHANNEL",
             user_id="UOWNER",
             allowed_bots={JARVIS_BOT_ID: JARVIS_USER_ID},
-            executable="/bin/codex",
-            workspace=WORKSPACE,
+            runtime=runtime,
             event_store=tmp_path / "events.db",
         )
         bolt.event.assert_called_once_with("app_mention")
@@ -72,26 +74,27 @@ def notices(say):
         {"user": None, "bot_id": JARVIS_BOT_ID, "subtype": "bot_message", "thread_ts": None},
     ],
 )
-def test_authorized_mentions_share_executor_and_statuses(make_listener, slack_mention, monkeypatch, caplog, identity):
-    listener = make_listener()
+def test_authorized_mentions_share_executor_and_statuses(make_listener, slack_mention, caplog, identity):
+    runtime = Mock(spec=RuntimeAdapter)
+    listener = make_listener(runtime)
     body, event, context, say = slack_mention
     event.update(identity)
     invoked = Mock()
 
-    def run(executable, workspace, prompt, *, on_start, domains):
+    def run(prompt, *, on_start):
         assert notices(say) == ["Task accepted"]
-        invoked(executable, workspace, prompt)
+        invoked(prompt)
         on_start()
         assert notices(say) == ["Task accepted", "Task started"]
-        return app.ExecutionResult("succeeded", 0, 2.5, task=SUCCESS)
+        return RuntimeResult("succeeded", 0, 2.5, output=SUCCESS)
 
-    monkeypatch.setattr(app, "run_codex", run)
+    runtime.run.side_effect = run
     with caplog.at_level(logging.INFO, logger=app.__name__):
         listener(body, event, context, say)
         listener(body, event, context, say)
-        make_listener()(body, event, context, say)
+        make_listener(runtime)(body, event, context, say)
 
-    invoked.assert_called_once_with("/bin/codex", WORKSPACE, REQUEST)
+    invoked.assert_called_once_with(REQUEST)
     assert notices(say) == [
         "Task accepted",
         "Task started",
@@ -119,19 +122,18 @@ def test_authorized_mentions_share_executor_and_statuses(make_listener, slack_me
         ({"user": JARVIS_USER_ID}, "user_not_allowed"),
     ],
 )
-def test_unauthorized_mentions_are_only_logged(make_listener, slack_mention, monkeypatch, caplog, updates, reason):
-    run = Mock()
-    monkeypatch.setattr(app, "run_codex", run)
+def test_unauthorized_mentions_are_only_logged(make_listener, slack_mention, caplog, updates, reason):
+    runtime = Mock(spec=RuntimeAdapter)
     body, event, context, say = slack_mention
     for key, value in updates.items():
         (body if key in body else event)[key] = value
 
     with caplog.at_level(logging.INFO, logger=app.__name__):
-        make_listener()(body, event, context, say)
+        make_listener(runtime)(body, event, context, say)
 
     assert f"reason={reason}" in caplog.text
     say.assert_not_called()
-    run.assert_not_called()
+    runtime.run.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -143,19 +145,32 @@ def test_unauthorized_mentions_are_only_logged(make_listener, slack_mention, mon
         ({"event_id": None}, "缺少有效的 Slack Event ID"),
     ],
 )
-def test_authorized_rejections_are_reported(make_listener, slack_mention, monkeypatch, updates, reason):
-    run = Mock()
-    monkeypatch.setattr(app, "run_codex", run)
+def test_authorized_rejections_are_reported(make_listener, slack_mention, updates, reason):
+    runtime = Mock(spec=RuntimeAdapter)
     body, event, context, say = slack_mention
     for key, value in updates.items():
         (body if key in body else event)[key] = value
 
-    make_listener()(body, event, context, say)
+    make_listener(runtime)(body, event, context, say)
 
-    run.assert_not_called()
+    runtime.run.assert_not_called()
     assert len(notices(say)) == 1
     assert notices(say)[0].startswith("Task rejected\n")
     assert reason in notices(say)[0]
+
+
+@pytest.fixture
+def codex_runtime():
+    def create(domains=None):
+        return CodexAdapter(
+            executable="/bin/codex",
+            workspace=WORKSPACE,
+            bridge_dir=app.BRIDGE_DIR,
+            schema_path=app.TASK_RESULT_SCHEMA,
+            domains=domains or {},
+        )
+
+    return create
 
 
 @pytest.fixture
@@ -180,8 +195,8 @@ def mock_runtime(monkeypatch):
         process.communicate.side_effect = communicate
         process.wait.return_value = -9
         kill_group = Mock()
-        monkeypatch.setattr(app.os, "killpg", kill_group)
-        monkeypatch.setattr(app.subprocess, "Popen", popen)
+        monkeypatch.setattr(codex_adapter.os, "killpg", kill_group)
+        monkeypatch.setattr(codex_adapter.subprocess, "Popen", popen)
         return popen, process, kill_group
 
     return create
@@ -222,6 +237,7 @@ WITH_ARTIFACTS = {
         ({}, ("failed", "succeeded", "0", "unavailable", "沒有產生結構化結果", True)),
         ({"output": ""}, ("failed", "succeeded", "0", "unavailable", "結構化結果為空", True)),
         ({"output": "not JSON"}, ("failed", "succeeded", "0", "unavailable", "並非有效的 JSON", True)),
+        ({"output": "null"}, ("failed", "succeeded", "0", "unavailable", "JSON Schema（root）", True)),
         (
             {"output": json.dumps({"task_status": "completed"})},
             ("failed", "succeeded", "0", "unavailable", "JSON Schema", True),
@@ -240,12 +256,14 @@ WITH_ARTIFACTS = {
         ),
     ],
 )
-def test_runtime_and_task_statuses_are_independent(make_listener, slack_mention, mock_runtime, options, expected, tmp_path):
+def test_runtime_and_task_statuses_are_independent(
+    make_listener, slack_mention, codex_runtime, mock_runtime, options, expected, tmp_path
+):
     popen, process, kill_group = mock_runtime(**options)
     terminal, runtime_status, exit_code, task_status, detail, started = expected
     body, event, context, say = slack_mention
 
-    make_listener()(body, event, context, say)
+    make_listener(codex_runtime())(body, event, context, say)
 
     replies = notices(say)
     assert replies[:-1] == (["Task accepted", "Task started"] if started else ["Task accepted"])
@@ -263,35 +281,38 @@ def test_runtime_and_task_statuses_are_independent(make_listener, slack_mention,
     else:
         assert detail in saved["detail"]
     if options.get("timeout"):
-        kill_group.assert_called_once_with(process.pid, app.signal.SIGKILL)
+        kill_group.assert_called_once_with(process.pid, codex_adapter.signal.SIGKILL)
         process.wait.assert_called_once_with()
     argv = popen.call_args.args[0]
     result_path = Path(argv[argv.index("--output-last-message") + 1])
     assert not result_path.parent.exists()
 
 
-def test_independent_result_files_ignore_stdout_and_previous_results(mock_runtime):
+def test_independent_result_files_ignore_stdout_and_previous_results(codex_runtime, mock_runtime):
     popen, process, _ = mock_runtime(output=json.dumps(SUCCESS))
 
-    first = app.run_codex("/bin/codex", WORKSPACE, REQUEST, on_start=Mock())
+    runtime = codex_runtime()
+    first = runtime.run(REQUEST, on_start=Mock())
     process.communicate.side_effect = None
     process.communicate.return_value = (json.dumps(SUCCESS), None)
-    second = app.run_codex("/bin/codex", WORKSPACE, REQUEST, on_start=Mock())
+    second = runtime.run(REQUEST, on_start=Mock())
 
     paths = [Path(call.args[0][call.args[0].index("--output-last-message") + 1]) for call in popen.call_args_list]
     assert paths[0] != paths[1]
     assert all(not path.parent.exists() for path in paths)
-    assert first.task == SUCCESS
-    assert second.runtime_status == "succeeded" and second.task is None
+    assert first.output == SUCCESS
+    assert second.runtime_status == "succeeded" and second.output is None
     assert "沒有產生結構化結果" in second.detail
 
 
-def test_long_results_are_private_with_one_terminal_status(make_listener, slack_mention, mock_runtime, tmp_path):
+def test_long_results_are_private_with_one_terminal_status(
+    make_listener, slack_mention, codex_runtime, mock_runtime, tmp_path
+):
     result = "a" * 3700 + "<@UANOTHER> <!channel>\n" + "b" * 4000
     task = {**WITH_ARTIFACTS, "result": result}
     mock_runtime(output=json.dumps(task))
     body, event, context, say = slack_mention
-    make_listener()(body, event, context, say)
+    make_listener(codex_runtime())(body, event, context, say)
     updates = notices(say)[2:]
 
     assert len(updates) == 1
@@ -304,7 +325,7 @@ def test_long_results_are_private_with_one_terminal_status(make_listener, slack_
     assert stored.parent.stat().st_mode & 0o777 == 0o700
 
 
-def test_run_codex_keeps_limits_and_separates_runtime_instructions(mock_runtime, monkeypatch, tmp_path):
+def test_codex_adapter_keeps_limits_and_separates_runtime_instructions(codex_runtime, mock_runtime, monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
     monkeypatch.setenv("SLACK_BOT_TOKEN", "test-token")
@@ -312,8 +333,8 @@ def test_run_codex_keeps_limits_and_separates_runtime_instructions(mock_runtime,
     popen, process, _ = mock_runtime(output=json.dumps(SUCCESS))
     on_start = Mock()
 
-    domains = app.network_domains("example.com, API.EXAMPLE.ORG")
-    assert app.run_codex("/bin/codex", WORKSPACE, REQUEST, on_start=on_start, domains=domains).task == SUCCESS
+    domains = codex_adapter.network_domains("example.com, API.EXAMPLE.ORG")
+    assert codex_runtime(domains).run(REQUEST, on_start=on_start).output == SUCCESS
 
     args = popen.call_args.args[0]
     assert args[:4] == ["/bin/codex", "--ask-for-approval", "never", "exec"]
@@ -321,7 +342,7 @@ def test_run_codex_keeps_limits_and_separates_runtime_instructions(mock_runtime,
     assert args[args.index("--output-schema") + 1] == str(app.TASK_RESULT_SCHEMA)
     assert args[-1] == "-" and REQUEST not in args
     settings = tomllib.loads("\n".join(args[index + 1] for index, arg in enumerate(args) if arg == "-c"))
-    assert settings["developer_instructions"] == app.RUNTIME_INSTRUCTIONS
+    assert settings["developer_instructions"] == codex_adapter.RUNTIME_INSTRUCTIONS
     assert settings["default_permissions"] == "slack-workspace"
     assert settings["web_search"] == "disabled" and settings["mcp_servers"] == {}
     profile = settings["permissions"]["slack-workspace"]
@@ -344,7 +365,7 @@ def test_run_codex_keeps_limits_and_separates_runtime_instructions(mock_runtime,
     assert popen.call_args.kwargs["cwd"] == WORKSPACE
     assert not {"SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"} & popen.call_args.kwargs["env"].keys()
     on_start.assert_called_once_with()
-    process.communicate.assert_called_once_with(REQUEST, timeout=app.CODEX_TIMEOUT_SECONDS)
+    process.communicate.assert_called_once_with(REQUEST, timeout=codex_adapter.CODEX_TIMEOUT_SECONDS)
 
 
 def test_main_loads_workspace_and_both_allowlists_from_dotenv(tmp_path, monkeypatch):
@@ -370,7 +391,7 @@ def test_main_loads_workspace_and_both_allowlists_from_dotenv(tmp_path, monkeypa
         encoding="utf-8",
     )
     monkeypatch.setattr(app, "BRIDGE_DIR", repo)
-    monkeypatch.setattr(app.shutil, "which", Mock(return_value="/bin/codex"))
+    monkeypatch.setattr(codex_adapter.shutil, "which", Mock(return_value="/bin/codex"))
     register = Mock()
     handler = Mock()
     bolt = Mock()
@@ -386,10 +407,14 @@ def test_main_loads_workspace_and_both_allowlists_from_dotenv(tmp_path, monkeypa
         channel_id="CCHANNEL",
         user_id="UOWNER",
         allowed_bots={JARVIS_BOT_ID: JARVIS_USER_ID},
-        executable="/bin/codex",
-        workspace=workspace.resolve(),
+        runtime=CodexAdapter(
+            executable="/bin/codex",
+            workspace=workspace.resolve(),
+            bridge_dir=repo,
+            schema_path=app.TASK_RESULT_SCHEMA,
+            domains={"example.com": "allow"},
+        ),
         event_store=repo / "slack-events.db",
-        domains={"example.com": "allow"},
     )
     handler.assert_called_once_with(bolt, "example-app-token")
     handler.return_value.start.assert_called_once_with()
@@ -398,12 +423,12 @@ def test_main_loads_workspace_and_both_allowlists_from_dotenv(tmp_path, monkeypa
 @pytest.mark.parametrize("host", ["*", "*.example.com", "localhost", "127.0.0.1", "https://example.com"])
 def test_network_allowlist_rejects_broad_or_non_dns_destinations(host):
     with pytest.raises(ValueError, match="exact DNS"):
-        app.network_domains(host)
+        codex_adapter.network_domains(host)
 
 
-def test_empty_network_allowlist_disables_egress(mock_runtime):
+def test_empty_network_allowlist_disables_egress(codex_runtime, mock_runtime):
     popen, _, _ = mock_runtime(output=json.dumps(SUCCESS))
-    assert app.run_codex("/bin/codex", WORKSPACE, REQUEST, on_start=Mock(), domains={}).task == SUCCESS
+    assert codex_runtime().run(REQUEST, on_start=Mock()).output == SUCCESS
     assert "permissions.slack-workspace.network.enabled=false" in popen.call_args.args[0]
 
 
