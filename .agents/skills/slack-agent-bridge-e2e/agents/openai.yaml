@@ -1,0 +1,14 @@
+interface:
+  display_name: slack agent bridge e2e
+  short_description: Execute end-to-end regression tests for Slack Agent Bridge through
+    real Slack agent-to-agent task delegation, autonomous thread monitoring, and structured
+    test result validation.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
