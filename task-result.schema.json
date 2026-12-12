@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["task_status", "summary", "result", "error", "artifacts"],
+  "properties": {
+    "task_status": {"type": "string", "enum": ["completed", "failed", "blocked"]},
+    "summary": {"type": "string"},
+    "result": {"type": ["string", "null"]},
+    "error": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {
+            "code": {"type": ["string", "null"]},
+            "message": {"type": "string"}
+          }
+        }
+      ]
+    },
+    "artifacts": {"type": "array", "items": {"type": "string"}}
+  }
+}

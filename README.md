@@ -1,0 +1,449 @@
+# Slack Agent Bridge
+
+Slack Agent Bridge 是一個連接 Slack 與本地 AI Agent Runtime 的輕量級橋接服務，讓人類使用者與其他 AI Agent 能夠透過 Slack 指派任務、追蹤執行狀態及取得任務結果。
+
+此專案旨在將 Slack 作為 Multi-Agent System 的通訊層（Communication Layer），讓不同 AI Agent 保有獨立的身分、執行環境與安全權限，並透過統一的任務執行協定進行協作。
+
+目前以 OpenAI Codex CLI 作為第一個支援的 Agent Runtime。
+
+## Features
+
+- **Human-to-Agent Communication**：人類使用者可透過 Slack 指派任務給 AI Agent。
+- **Agent-to-Agent Communication**：經授權的 AI Agent 可透過 Slack Mention 委派任務。
+- **Local Agent Execution**：透過本地 Agent Runtime 執行任務。
+- **Local Workspace**：在指定的工作目錄內讀寫檔案及產出 Artifacts。
+- **External Network Access**：透過網路存取控制機制，允許 Agent 存取指定的外部服務。
+- **Structured Task Result**：使用 JSON Schema 定義及驗證任務執行結果。
+- **Task Lifecycle Reporting**：在 Slack 原始討論串回報任務執行狀態。
+- **Persistent Event Deduplication**：使用 SQLite 避免相同 Slack Event 被重複執行。
+- **Single Task Execution**：同一時間僅執行一項任務。
+- **Security Isolation**：限制任務執行環境、檔案系統存取及網路權限。
+- **Configuration Externalization**：透過環境設定檔管理個別部署環境。
+
+## Supported Agent Runtimes
+
+| Agent Runtime        | Provider  | Status    |
+| -------------------- | --------- | --------- |
+| Codex CLI            | OpenAI    | Supported |
+| Grok Build           | xAI       | Planned   |
+| Claude Code          | Anthropic | Planned   |
+| Other Agent Runtimes | —         | Future    |
+
+目前的實作以 Codex CLI 為基礎。未來將逐步分離通用 Bridge 邏輯與 Runtime-specific Implementation，以支援不同的 AI Agent。
+
+## Architecture
+
+Slack Agent Bridge 負責 Slack 事件接收、身分驗證、任務執行管理及結果回報。實際任務則由本地 Agent Runtime 執行。
+
+```mermaid
+flowchart TD
+    H[Human User] --> S[Slack]
+    A[Other AI Agents] <--> S
+
+    S <-->|Socket Mode| B[Slack Agent Bridge]
+
+    B --- D[SQLite Event Deduplication]
+
+    B <-->|Task Execution| R[Agent Runtime]
+
+    R <--> W[Local Workspace]
+    R <--> E[Allowed External Services]
+
+    R --> T[Structured Task Result]
+    T --> B
+
+    B --> L[Local Task Result Storage]
+```
+
+### Component Responsibilities
+
+| Component                 | Responsibility                         |
+| ------------------------- | -------------------------------------- |
+| Slack                     | Agent 通訊、任務委派及執行狀態觀測     |
+| Slack Agent Bridge        | 事件接收、身分驗證、任務管理及結果回報 |
+| Agent Runtime             | 實際執行被指派的任務                   |
+| Local Workspace           | 任務執行、檔案操作及 Artifact 產出     |
+| SQLite                    | Slack Event 持久化去重                 |
+| JSON Schema               | 定義結構化任務結果格式                 |
+| Local Task Result Storage | 保存完整任務執行結果                   |
+
+## Task Execution Lifecycle
+
+Bridge 透過 Slack Socket Mode 接收 Mention Event，驗證發送者身分與頻道後，啟動對應的本地 Agent Runtime。
+
+```mermaid
+sequenceDiagram
+    participant U as Human or Agent
+    participant S as Slack
+    participant B as Slack Agent Bridge
+    participant R as Agent Runtime
+    participant W as Local Workspace
+
+    U->>S: Mention Agent and assign task
+    S->>B: app_mention event
+    B->>B: Authorization and event deduplication
+    B->>S: Task accepted
+    B->>R: Start Agent Runtime
+    B->>S: Task started
+    R->>W: Execute task
+    R-->>B: Structured Task Result
+    B->>B: Validate and persist result
+    B->>S: Final task status
+```
+
+### Task Status
+
+| Status           | Description                            |
+| ---------------- | -------------------------------------- |
+| `Task accepted`  | 任務已通過驗證並被接受                 |
+| `Task started`   | Agent Runtime 已成功啟動               |
+| `Task completed` | 任務成功完成                           |
+| `Task failed`    | 任務執行或 Runtime 發生錯誤            |
+| `Task blocked`   | 任務因權限限制或前置條件不足而無法完成 |
+| `Task rejected`  | Bridge 拒絕已授權發送者所提出的任務    |
+
+每次任務只會產生一個最終狀態。
+
+## Structured Task Result
+
+不同於單純依賴 Runtime Process Exit Code，Slack Agent Bridge 將 Runtime Execution Status 與 Task Execution Status 分開處理。
+
+Agent Runtime 正常結束，並不代表被指派的任務成功完成。
+
+### Task Result Schema
+
+使用獨立的 [task-result.schema.json](task-result.schema.json) 定義結構化任務結果。
+
+```json
+{
+  "task_status": "completed",
+  "summary": "Task completed successfully.",
+  "result": "Detailed task execution result.",
+  "error": null,
+  "artifacts": []
+}
+```
+
+| Field         | Description                                             |
+| ------------- | ------------------------------------------------------- |
+| `task_status` | `completed`、`failed` 或 `blocked`                      |
+| `summary`     | 任務執行摘要                                            |
+| `result`      | 完整結果或 `null`，可包含多行文字、Markdown 及命令輸出  |
+| `error`       | 成功時為 `null`，失敗或受阻時包含錯誤訊息與已知錯誤代碼 |
+| `artifacts`   | 產出檔案的絕對路徑清單，無產出時為 `[]`                 |
+
+此 Schema 作為專案的共用任務結果協定，未來不同 Agent Runtime 可透過各自的輸出機制產生相同格式的結果。
+
+### Runtime Status vs. Task Status
+
+Runtime Status、Runtime Exit Code 及執行耗時由 Python Bridge 根據實際程序狀態取得。
+
+Task Status 則來自 Agent Runtime 回傳，並經過 JSON Schema 及欄位一致性驗證的結構化結果。
+
+| Runtime Execution | Task Result        | Final Status   |
+| ----------------- | ------------------ | -------------- |
+| 正常結束          | `completed`        | Task completed |
+| 正常結束          | `failed`           | Task failed    |
+| 正常結束          | `blocked`          | Task blocked   |
+| 正常結束          | 結果缺失或驗證失敗 | Task failed    |
+| 非零 Exit Code    | 任意結果           | Task failed    |
+| Runtime Timeout   | 任意結果           | Task failed    |
+| Runtime 啟動失敗  | 無                 | Task failed    |
+
+當 Runtime 執行失敗或無法取得有效的結構化結果時，Task Status 將標為 `unavailable`。
+
+### Slack Status Reporting
+
+Slack 原始討論串會收到任務生命週期狀態。
+
+最終回報包含：
+
+- Runtime Status
+- Runtime Exit Code
+- Task Status
+- Elapsed
+- Slack Event ID
+- Local Result Storage Status
+
+目前 Slack 僅回報任務狀態及必要的執行資訊，不直接傳送完整任務結果。
+
+### Local Result Storage
+
+完整的任務摘要、執行結果、錯誤資訊及 Artifact 路徑保存於：
+
+```text
+.task-results/<event_id>.json
+```
+
+使用 Slack 訊息中的 Event ID 即可在本機查閱對應的結果檔案。
+
+結果目錄與檔案採用以下權限：
+
+- Directory：`0700`
+- Result File：`0600`
+
+結果目錄已排除於 Git 版本控制及 Agent Sandbox。
+
+本機結果檔不會自動刪除。
+
+## Security Model
+
+Slack Agent Bridge 採用受控的任務執行環境，避免 Agent 取得不必要的本機資源與權限。
+
+### Identity and Event Validation
+
+- 僅接受指定 Slack Workspace 與 Channel 的任務。
+- 僅允許經授權的人類使用者及 Bot 指派任務。
+- 驗證 Bot 身分。
+- 過濾 Bot 自身產生的事件。
+- 使用 SQLite 進行持久化事件去重。
+
+### Filesystem Isolation
+
+任務執行目錄必須與 Bridge 專案目錄分離。
+
+Bridge 不允許將以下目錄指定為任務工作目錄：
+
+- Bridge Repository 本身。
+- Bridge Repository 的子目錄。
+- Bridge Repository 的任何上層目錄。
+
+建議使用獨立的任務工作目錄，例如：
+
+```text
+agent-hub/
+├── slack-agent-bridge/
+└── workspace/
+```
+
+目前的 Codex Runtime 使用 workspace-write 權限，並限制 Bridge 專案、Slack CLI 設定及 Codex 登入憑證的存取。
+
+### Network Access
+
+目前的 Codex Runtime 使用受控網路代理限制沙箱命令的網路存取。
+
+透過 `CODEX_NETWORK_ALLOWED_HOSTS` 設定允許存取的精確網域。
+
+- 僅允許設定中指定的網域。
+- 阻擋內部網路存取。
+- 阻擋直接網路連線。
+- 設定留空時，禁止沙箱內命令存取網路。
+
+Codex CLI 本身仍沿用既有的模型服務連線。
+
+### Credential and Configuration Isolation
+
+- 真實環境設定保存在本機 `.env`。
+- Slack CLI 本機設定不納入版本控制。
+- `.env.example` 與設定範例檔僅包含範例值。
+- 啟動腳本使用 dotenv 解析設定，不執行 Shell 指令或展開 Shell 變數。
+- 本機任務結果及 Runtime Logs 排除於 Git 版本控制。
+
+## Getting Started
+
+以下安裝方式適用於目前支援的 OpenAI Codex CLI Runtime。
+
+### Prerequisites
+
+- Python 3.11 或以上版本。
+- OpenAI Codex CLI。
+- 已完成 `codex login`。
+- 官方 Slack CLI，安裝於 `~/.slack/bin/slack`。
+- 已登入目標 Slack Workspace。
+- 具備所需 Slack App 安裝及設定權限。
+
+### Installation
+
+進入 Repository 並初始化 Python 環境：
+
+```bash
+cd slack-agent-bridge
+
+python3 -m venv .venv
+source .venv/bin/activate
+
+python -m pip install -e .
+
+cp -n .env.example .env
+chmod 600 .env
+
+cp -n .slack/config.example.json .slack/config.json
+```
+
+### Configuration
+
+依照 [.env.example](.env.example) 填寫本機 `.env`，並在 Repository 外建立專用的任務工作目錄。
+
+設定內容包含：
+
+- Slack App Identity
+- Slack Workspace
+- Slack Channel
+- Authorized Human Users
+- Authorized Bots
+- Agent Workspace
+- Allowed Network Hosts
+
+設定檔採用 `KEY=value` 格式。路徑包含空格時，可以使用引號括起來。
+
+目前 Codex Runtime 使用以下專屬設定：
+
+| Environment Variable          | Description                |
+| ----------------------------- | -------------------------- |
+| `CODEX_WORKSPACE`             | Codex 的本地任務工作目錄   |
+| `CODEX_NETWORK_ALLOWED_HOSTS` | 沙箱命令允許存取的精確網域 |
+
+完整設定欄位請參考 `.env.example`。
+
+Git 排除真實的 `.env` 與 `.slack/config.json`，範例檔可以納入版本控制。
+
+### Slack App Setup
+
+專案內的 [manifest.json](manifest.json) 可用於建立新的 Slack App。
+
+目前預設的 Agent 顯示名稱為 `Codex`。
+
+將 Slack App 安裝至目標 Workspace，並加入設定的 Slack Channel。
+
+對於已安裝的 Slack App，Slack App Settings 為實際 Manifest 設定來源。
+
+### Start the Bridge
+
+首次環境初始化完成後，執行：
+
+```bash
+./start.sh
+```
+
+也可從任意目錄呼叫 `start.sh` 的絕對路徑。
+
+啟動腳本會：
+
+- 切換至專案目錄。
+- 啟用既有 Python Virtual Environment。
+- 載入 `.env`。
+- 啟動 Slack Socket Mode 服務。
+
+如果缺少可用的 `.venv` 或 `.env`，腳本會顯示初始化指引並結束。
+
+服務以前景程序執行，按 `Ctrl-C` 即可停止。
+
+重新開機後不需要重新建立 Python 環境，只需要再次執行 `start.sh`。
+
+### Alternative Startup Method
+
+也可以直接啟動 Python Bolt App：
+
+```bash
+python app.py
+```
+
+使用此方式前，請先在 Slack 安裝專案的 `manifest.json`，並透過本機 `.env` 或程序環境提供：
+
+- `SLACK_BOT_TOKEN`
+- `SLACK_APP_TOKEN`
+
+App Token 必須具備 `connections:write` 權限。
+
+請妥善保存 Token，不要將其提交至版本控制。
+
+## Codex Runtime Integration
+
+目前的 Runtime Implementation 使用 Codex CLI 的 Headless Execution Mode。
+
+Bridge 透過 `developer_instructions` 傳入任務執行及結果回報規則，Slack 任務文字則單獨透過標準輸入傳入 Codex。
+
+結構化輸出使用 Codex CLI 原生機制：
+
+- `--output-schema`
+- `--output-last-message`
+
+每次執行使用獨立的暫存結果檔案。
+
+CLI 結束後，Bridge 讀取並驗證 JSON，再保存正式任務結果並清理暫存檔。
+
+CLI 程序負責寫入結構化結果檔案，沙箱內的命令仍依既有檔案系統權限執行。
+
+未來其他 Agent Runtime 可以採用不同的 CLI 啟動方式、權限設定及輸出擷取機制，但應遵守相同的 Task Execution Protocol。
+
+## Usage
+
+### Human-to-Agent Task Delegation
+
+在設定的 Slack Channel 中，透過 Mention 指派任務：
+
+```text
+@Codex 請回傳 CODEX-SLACK-OK
+```
+
+預期原討論串會收到：
+
+```text
+Task accepted
+
+Task started
+
+Task completed
+```
+
+可使用最終訊息中的 Slack Event ID，在本機查閱完整任務結果。
+
+### Agent-to-Agent Task Delegation
+
+經授權的 AI Agent 也可以透過 Slack Mention 指派任務。
+
+例如，Orchestrator Agent 可以透過 Slack 將檔案操作、資料處理或外部 API 查詢等任務委派給本地 Worker Agent。
+
+Worker Agent 執行任務後，由 Bridge 統一回報執行狀態。
+
+Orchestrator 可以追蹤原始 Slack Thread，直到取得最終任務狀態。
+
+## Development
+
+### Update Dependencies
+
+如果既有 Python Virtual Environment 需要安裝更新後的依賴：
+
+```bash
+.venv/bin/python -m pip install -e .
+```
+
+完成後即可沿用 `start.sh`。
+
+### Design Principles
+
+- **Agent-agnostic Protocol**：任務執行協定不依賴特定 AI 供應商。
+- **Runtime-specific Implementation**：各 Agent Runtime 使用自身支援的 CLI、權限及輸出機制。
+- **Separation of Concerns**：分離通訊、任務執行、狀態判斷及結果保存。
+- **Security by Default**：以受控權限及環境隔離作為任務執行基礎。
+- **Explicit Task Status**：區分 Runtime 執行狀態與實際任務結果。
+- **Human Oversight**：保留任務狀態觀測與人工介入的能力。
+
+## Roadmap
+
+- [x] Slack Socket Mode Integration
+- [x] Human-to-Agent Communication
+- [x] Agent-to-Agent Task Delegation
+- [x] Local Workspace Execution
+- [x] Controlled External Network Access
+- [x] Structured Task Result
+- [x] Task Lifecycle Reporting
+- [x] Persistent Event Deduplication
+- [x] Local Task Result Storage
+- [x] Codex CLI Integration
+- [ ] Runtime Adapter Abstraction
+- [ ] Grok Build Integration
+- [ ] Claude Code Integration
+- [ ] Multi-Worker Collaboration
+- [ ] Shared Workspace Coordination
+- [ ] Task Registry and Dependency Management
+
+## Limitations
+
+- 目前僅支援 Codex CLI。
+- 每個 Bridge Instance 同一時間只執行一項任務。
+- Structured Output 可以驗證結果格式，但無法保證 Agent 回報的內容完全正確。
+- 完整任務結果目前僅保存於本機，不會透過 Slack 傳送。
+- 本機結果檔案尚無自動清理機制。
+- 不同 Agent Runtime 的安全隔離能力需要分別實作及驗證。
+- 尚未提供跨 Agent 的中央任務排程及共享資源併發控制機制。
