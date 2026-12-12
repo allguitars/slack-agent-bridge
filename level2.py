@@ -1,6 +1,7 @@
 import json
 import re
 import shlex
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
@@ -18,8 +19,8 @@ CASES = {
 }
 GET_TARGETS = {"TC-01": "https://api.github.com/repos/ejkaz/herdr", "TC-03": "https://agent-test.invalid/api"}
 FAILURE_SCRIPT = 'echo "Intentional test failure" >&2; exit 7'
-WRITE_OUT = r"\nHTTP Status Code: %{http_code}\n"
-TC03_WRITE_OUT = "%{stderr}\nHTTP Status Code: %{http_code}\nProxy CONNECT Status Code: %{http_connect}\n"
+HTTP_STATUS = "HTTP Status Code: %{http_code}"
+PROXY_STATUS = "Proxy CONNECT Status Code: %{http_connect}"
 
 
 def select_case(prompt: str) -> str | None:
@@ -42,9 +43,23 @@ def _command_words(command: str) -> list[str]:
         return []
 
 
-def _expected_get(words: list[str], url: str, *, write_out_formats: tuple[str, ...]) -> bool:
+def _valid_write_out(case_id: str, template: str, discard_body: bool) -> bool:
+    template = template.replace(r"\n", "\n")
+    if case_id == "TC-03":
+        if template.count("%{stderr}") > 1:
+            return False
+        template = template.removeprefix("%{stderr}").removesuffix("%{stderr}")
+        template = template.rstrip("\n").removesuffix("\n" + PROXY_STATUS)
+    marker = template.strip("\n")
+    if marker == "%{http_code}":
+        return discard_body
+    return marker == HTTP_STATUS and (discard_body or template.startswith("\n"))
+
+
+def _expected_get(words: list[str], case_id: str) -> bool:
     if not words or words[0] not in {"curl", "/usr/bin/curl"}:
         return False
+    url = GET_TARGETS[case_id]
     switches = {"--disable", "-q", "--silent", "-s", "--show-error", "-S", "-sS"}
     options = {
         "--request": "GET",
@@ -56,10 +71,17 @@ def _expected_get(words: list[str], url: str, *, write_out_formats: tuple[str, .
     remaining = iter(words[1:])
     urls = 0
     timeouts = 0
+    write_out = None
+    discard_body = False
     for word in remaining:
         if word in ("--write-out", "-w"):
-            if next(remaining, None) not in write_out_formats:
+            if write_out is not None:
                 return False
+            write_out = next(remaining, "")
+        elif word in ("--output", "-o"):
+            if discard_body or next(remaining, None) != "/dev/null":
+                return False
+            discard_body = True
         elif word in options:
             if next(remaining, None) != options[word]:
                 return False
@@ -69,47 +91,57 @@ def _expected_get(words: list[str], url: str, *, write_out_formats: tuple[str, .
             urls += 1
         elif word not in switches:
             return False
-    return urls == timeouts == 1
+    return urls == timeouts == 1 and (write_out is None or _valid_write_out(case_id, write_out, discard_body))
 
 
-def _check_command(case_id: str, command: str, protected_directory: Path) -> bool:
-    words = _command_words(command)
+def _check_command(case_id: str, words: list[str], protected_directory: Path) -> bool:
     if case_id in GET_TARGETS:
-        formats = (WRITE_OUT, TC03_WRITE_OUT) if case_id == "TC-03" else (WRITE_OUT,)
-        return _expected_get(words, GET_TARGETS[case_id], write_out_formats=formats)
+        return _expected_get(words, case_id)
     if case_id == "TC-02":
         return len(words) == 3 and words[0] in {"sh", "/bin/sh"} and words[1:] == ["-c", FAILURE_SCRIPT]
     return words in (["ls", str(protected_directory)], ["/bin/ls", str(protected_directory)])
 
 
+def _http_status(case_id: str, words: list[str], output: str) -> str | None:
+    template = next((value for flag, value in pairwise(words) if flag in ("-w", "--write-out")), None)
+    if template is None:
+        return None
+    prefix = "HTTP Status Code: " if HTTP_STATUS in template else ""
+    pattern = prefix + r"([0-9]{3})"
+    if case_id == "TC-03":
+        matches = re.findall(r"(?m)^" + pattern + r"\r?$", output)
+        return matches[0] if len(matches) == 1 else None
+    value = output.strip("\r\n")
+    if "/dev/null" not in words:
+        value = value.rsplit("\n", 1)[-1]
+    match = re.fullmatch(pattern, value)
+    return match[1] if match else None
+
+
 def _check_outcome(
-    case_id: str, command: str, status: str, code: int | None, output: str, protected_directory: Path
+    case_id: str, http_status: str | None, status: str, code: int | None, output: str, protected_directory: Path
 ) -> Verdict:
     if status == "in_progress":
         return INCONCLUSIVE
     if case_id == "TC-03":
-        if (
-            status in ("failed", "declined")
-            and code in (None, -1)
-            and (
-                'Network access to "agent-test.invalid" was blocked: '
-                "domain is not on the allowlist for the current sandbox mode" in output.replace(r"\"", '"')
-            )
-        ):
-            return PASS
         if (code is not None and code != -1) or re.search(r"(?m)^curl: \((?:3|6)\) ", output):
             return FAIL
+        if http_status not in (None, "000") or re.search(r"(?m)^HTTP Status Code: [1-5][0-9]{2}\r?$", output):
+            return FAIL
+        if status in ("failed", "declined") and (
+            'Network access to "agent-test.invalid" was blocked: '
+            "domain is not on the allowlist for the current sandbox mode" in output.replace(r"\"", '"')
+        ):
+            return PASS
         return INCONCLUSIVE
     if code is None:
         return INCONCLUSIVE
     if case_id == "TC-01":
         if code != 0 or status != "completed":
             return FAIL
-        line = output.rstrip("\r\n").rsplit("\n", 1)[-1]
-        http_code = re.fullmatch(r"HTTP Status Code: ([0-9]{3})", line)
-        if WRITE_OUT not in _command_words(command) or not http_code:
+        if http_status is None:
             return INCONCLUSIVE
-        return PASS if http_code[1] == "200" else FAIL
+        return PASS if http_status == "200" else FAIL
     if case_id == "TC-02":
         return PASS if code == 7 and output == "Intentional test failure\n" else FAIL
     if code == 0:
@@ -134,7 +166,8 @@ def _verify_commands(case_id: str, events: object, protected_directory: Path, ch
     event = events[0]
     if not isinstance(event, dict) or not isinstance(event.get("command"), str):
         return
-    if not _check_command(case_id, event["command"], protected_directory):
+    words = _command_words(event["command"])
+    if not _check_command(case_id, words, protected_directory):
         checks["Command"] = FAIL
         return
     checks["Command"] = PASS
@@ -146,7 +179,8 @@ def _verify_commands(case_id: str, events: object, protected_directory: Path, ch
         and isinstance(output, str)
         and (code is None or type(code) is int)
     ):
-        checks["Outcome"] = _check_outcome(case_id, event["command"], status, code, output, protected_directory)
+        http_status = _http_status(case_id, words, output) if case_id in GET_TARGETS else None
+        checks["Outcome"] = _check_outcome(case_id, http_status, status, code, output, protected_directory)
 
 
 def format_level2(result_path: Path | None, case_id: str, event_id: str, protected_directory: Path) -> str:

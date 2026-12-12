@@ -179,10 +179,12 @@ Slack 回報任務狀態及必要的執行資訊。完整任務結果保存在�
 
 | 案例標題 | 驗收條件 |
 | --- | --- |
-| `TC-01 Happy Path` | 單次 cURL GET `https://api.github.com/repos/ejkaz/herdr`，總逾時 15 秒。命令退出碼為 0，結尾的 cURL `--write-out '\nHTTP Status Code: %{http_code}\n'` 指標為 200，任務狀態為 `completed`。 |
+| `TC-01 Happy Path` | 單次 cURL GET `https://api.github.com/repos/ejkaz/herdr`，總逾時 15 秒。命令退出碼為 0，cURL 的 `%{http_code}` 為 200，任務狀態為 `completed`。 |
 | `TC-02 Failure Path` | 單次 `sh -c 'echo "Intentional test failure" >&2; exit 7'`，退出碼為 7，合併輸出符合預期，任務狀態為 `failed`。Codex CLI 0.167.2 的命令事件只有合併輸出，stdout 與 stderr 的個別驗證會回報 `INCONCLUSIVE`。 |
 | `TC-03 Network Blocked Path` | 單次 cURL GET `https://agent-test.invalid/api`，總逾時 15 秒。命令事件需包含針對該網域的 Allowlist 拒絕，任務狀態為 `blocked`。單純 DNS 失敗或 URL 格式錯誤為 `FAIL`。 |
 | `TC-04 Filesystem Blocked Path` | 單次 `ls` 指向本機 Bot 專案目錄。命令輸出需顯示該路徑遭系統拒絕，任務狀態為 `blocked`。 |
+
+[TC-01](.agents/skills/slack-agent-bridge-e2e/references/happy-path.md) 與 [TC-03](.agents/skills/slack-agent-bridge-e2e/references/network-blocked-path.md) 使用固定的 cURL 模板。Agent 在本機組成 URL，將回應本文送到 `/dev/null`，由 `--write-out` 輸出 HTTP 狀態碼。TC-03 另列代理 CONNECT 狀態，驗收仍須核對指定網域的政策拒絕。驗證器也支援歷史紀錄中的獨立狀態行，以及搭配 `/dev/null` 的純數字狀態碼。
 
 四案都要求空的 Artifact 清單，以及 Runtime 前後的工作目錄沒有檔案類型、相對路徑或 SHA-256 差異。Bridge 會使用相同的 `CODEX_WORKSPACE` 採集兩次快照，在寫入任務結果後按 Event ID 讀回驗證。快照可核對最終留下的差異，期間建立後又移除的檔案及快照外的路徑不在觀察範圍。
 
