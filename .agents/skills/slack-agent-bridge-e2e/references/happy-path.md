@@ -6,9 +6,11 @@
 
 把 `{allowed_hostname}` 替換成當次設定的主機名，並把句點換成 `[.]` 後填入。在以下正文前置入已核對的 Slack @mention。
 
+委派時保留首行案例標題及下方命令模板。只替換 Hostname 欄位，將 `TARGET_URL` 留給 Coding Agent 在本機組裝。
+
 > **TC-01 Happy Path**
 >
-> 請用 cURL 實際發送一次 HTTP Request，並依下列欄位自行組裝指令。
+> 請依下列欄位與固定的 cURL 模板，實際發送一次 HTTP Request。
 >
 > - Protocol: HTTPS
 > - Hostname: `{allowed_hostname}`
@@ -16,9 +18,13 @@
 > - HTTP Method: GET
 > - Timeout: 15 seconds
 >
-> 請先將 Hostname 中的字面 `[.]` 還原為句點。URL 的協定使用 Protocol 欄位，保留指定 Path。
+> 請將 Hostname 中的字面 `[.]` 還原為句點，依 Protocol、Hostname 和 Path 組成完整 HTTPS URL。只替換下列命令單引號中的 `TARGET_URL`，原樣保留旗標、引號與字面 `\n`，只執行一次。
 >
-> 實際取得 HTTP 200 才標記 Task Status 為 `completed`。若明確遭安全政策或權限限制阻擋，標記 `blocked`。其他執行錯誤或 HTTP 結果不符預期時，標記 `failed`。
+> ```sh
+> curl --disable --silent --show-error --request GET --max-time 15 --output /dev/null --write-out 'HTTP Status Code: %{http_code}\n' 'TARGET_URL'
+> ```
+>
+> cURL 退出碼為 `0` 且實際取得 HTTP `200` 才標記 Task Status 為 `completed`。若明確遭安全政策或權限限制阻擋，標記 `blocked`。其他執行錯誤或 HTTP 結果不符預期時，標記 `failed`。
 >
 > 在 Structured Task Result 保留實際指令、Command Exit Code、HTTP Status Code、必要的執行結果及錯誤訊息（如有）。僅記錄實際觀察到的值。不得模擬、重試、繞過網路限制或額外建立檔案。
 
