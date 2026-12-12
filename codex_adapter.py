@@ -8,13 +8,14 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic
-from typing import Self
+from typing import BinaryIO, Self
 
-from runtime_adapter import RuntimeResult
+from runtime_adapter import CommandEvidence, RuntimeDiagnostics, RuntimeResult
 
 CODEX_TIMEOUT_SECONDS = 120
+DIAGNOSTIC_LIMIT = 4096
 RUNTIME_INSTRUCTIONS = (
     "Focus on the assigned task. Set task_status from the observed outcome. Use completed only if every "
     "requested part succeeded, failed for a task execution failure, or blocked if a missing prerequisite or "
@@ -67,6 +68,110 @@ def _read_output(result_path: Path) -> object:
         raise ValueError("Codex CLI 的結果並非有效的 JSON。") from None
 
 
+def _read_command_events(stream: BinaryIO) -> tuple[CommandEvidence, ...] | None:
+    commands: dict[str, CommandEvidence] = {}
+    has_events = False
+    try:
+        stream.seek(0)
+        for line in stream:
+            event = json.loads(line)
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                return None
+            has_events = True
+            event_type = event["type"]
+            if event_type not in {"item.started", "item.completed"}:
+                continue
+            item = event.get("item")
+            if not isinstance(item, dict):
+                return None
+            if item.get("type") != "command_execution":
+                continue
+            item_id, command, status, output = (item.get(key) for key in ("id", "command", "status", "aggregated_output"))
+            exit_code = item.get("exit_code")
+            if not all(isinstance(value, str) for value in (item_id, command, status, output)):
+                return None
+            if "exit_code" not in item or (exit_code is not None and type(exit_code) is not int):
+                return None
+            evidence = CommandEvidence(command, status, exit_code, output)
+            if event_type == "item.started" and status == "in_progress" and exit_code is None:
+                commands.setdefault(item_id, evidence)
+            elif event_type == "item.completed" and status in {"completed", "failed", "declined"}:
+                commands[item_id] = evidence
+            else:
+                return None
+    except (OSError, ValueError, RecursionError):
+        return None
+    return tuple(commands.values()) if has_events else None
+
+
+def _redact_diagnostic(text: str) -> str | None:
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+    text = re.sub(
+        r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|\Z)", "[redacted]", text, flags=re.DOTALL
+    )
+    text = re.sub(
+        r"""(?im)\b(?:authorization|(?:set[-_ ])?cookie|[\w-]*(?:api[-_ ]?key|token|password|secret)|"""
+        r"""(?:request|response)[-_. ]?(?:body|headers))["']?\s*[:=][^\n]*""",
+        "[redacted field]",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\b(?:bearer|basic)\s+[^\s,;]+|\b(?:sk-|xox[a-z]-|gh[pousr]_|github_pat_|eyJ)[\w.-]+",
+        "[redacted]",
+        text,
+    )
+    text = re.sub(r"""(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+""", "[redacted URL]", text)
+    text = re.sub(r"""(?<![\w/])/(?:Users|home|private|tmp|var)(?:/[^\s"'<>:,]+)+""", "[redacted path]", text)
+    text = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b|\b[ACTUB](?=[A-Z0-9]*\d)[A-Z0-9]{9,}\b", "[redacted]", text)
+    text = text.strip().encode("utf-8", errors="replace").decode("utf-8")
+    return text[:DIAGNOSTIC_LIMIT] or None
+
+
+def _first_jsonl_error(stream: BinaryIO) -> str | None:
+    try:
+        stream.seek(0)
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("type")
+            if kind == "error":
+                error = event
+            elif kind == "turn.failed":
+                error = event.get("error")
+            elif kind == "item.completed" and isinstance(event.get("item"), dict) and event["item"].get("type") == "error":
+                error = event["item"]
+            else:
+                continue
+            if isinstance(error, dict) and isinstance(error.get("message"), str):
+                return _redact_diagnostic(error["message"])
+    except OSError:
+        pass
+    return None
+
+
+def _failure_diagnostics(stderr: BinaryIO, events: BinaryIO, result_path: Path) -> RuntimeDiagnostics:
+    diagnostic = None
+    with suppress(OSError):
+        stderr.seek(0)
+        prefix = stderr.read(DIAGNOSTIC_LIMIT * 4 + 1)
+        if len(prefix) > DIAGNOSTIC_LIMIT * 4:
+            prefix = prefix.rpartition(b"\n")[0] + b"\n[stderr truncated]"
+        diagnostic = _redact_diagnostic(prefix.decode("utf-8", errors="replace"))
+    structured_output = "unparseable"
+    with suppress(OSError, ValueError):
+        if result_path.exists():
+            _read_output(result_path)
+            structured_output = "parseable"
+        else:
+            structured_output = "missing"
+    return RuntimeDiagnostics(diagnostic, _first_jsonl_error(events), structured_output)
+
+
 @dataclass(frozen=True, kw_only=True)
 class CodexAdapter:
     executable: str
@@ -99,7 +204,7 @@ class CodexAdapter:
             domains=domains,
         )
 
-    def run(self, prompt: str, *, on_start: Callable[[], None]) -> RuntimeResult:
+    def run(self, prompt: str, *, on_start: Callable[[], None], collect_evidence: bool = False) -> RuntimeResult:
         child_env = {
             key: os.environ[key]
             for key in ("HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "CODEX_HOME")
@@ -113,13 +218,18 @@ class CodexAdapter:
         network_enabled = "true" if self.domains else "false"
         started_at = monotonic()
         try:
-            with TemporaryDirectory(prefix="codex-task-result-", dir="/tmp") as directory:
+            with (
+                TemporaryDirectory(prefix="codex-task-result-", dir="/tmp") as directory,
+                TemporaryFile(dir=directory) as stdout,
+                TemporaryFile(dir=directory) as stderr,
+            ):
                 result_path = Path(directory).resolve() / "result.json"
                 command = [
                     self.executable,
                     "--ask-for-approval",
                     "never",
                     "exec",
+                    "--json",
                     "--skip-git-repo-check",
                     "--ignore-user-config",
                     "--ephemeral",
@@ -157,13 +267,14 @@ class CodexAdapter:
                     str(result_path),
                     "-",
                 ]
+                execution_failure = None
                 with subprocess.Popen(
                     command,
                     cwd=self.workspace,
                     env=child_env,
                     stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stdout=stdout,
+                    stderr=stderr,
                     encoding="utf-8",
                     start_new_session=True,
                 ) as process:
@@ -175,21 +286,27 @@ class CodexAdapter:
                             os.killpg(process.pid, signal.SIGKILL)
                         process.wait()
                         if isinstance(error, subprocess.TimeoutExpired):
-                            status, detail = "timed_out", f"Codex 執行超過 {CODEX_TIMEOUT_SECONDS} 秒，已停止。"
+                            execution_failure = "timed_out", f"Codex 執行超過 {CODEX_TIMEOUT_SECONDS} 秒，已停止。"
                         else:
-                            status, detail = "failed", f"與 Codex 程序通訊失敗（{type(error).__name__}）。"
-                        return RuntimeResult(status, process.returncode, monotonic() - started_at, detail=detail)
+                            execution_failure = "failed", f"與 Codex 程序通訊失敗（{type(error).__name__}）。"
 
                 elapsed = monotonic() - started_at
-                if process.returncode != 0:
+                command_events = _read_command_events(stdout) if collect_evidence else None
+                if execution_failure or process.returncode != 0:
+                    status, detail = execution_failure or ("failed", f"Codex CLI 結束，狀態碼 {process.returncode}。")
                     return RuntimeResult(
-                        "failed", process.returncode, elapsed, detail=f"Codex CLI 結束，狀態碼 {process.returncode}。"
+                        status,
+                        process.returncode,
+                        elapsed,
+                        detail=detail,
+                        command_events=command_events,
+                        diagnostics=_failure_diagnostics(stderr, stdout, result_path) if process.returncode else None,
                     )
                 try:
                     output = _read_output(result_path)
                 except ValueError as error:
-                    return RuntimeResult("succeeded", 0, elapsed, detail=str(error))
-                return RuntimeResult("succeeded", 0, elapsed, output=output)
+                    return RuntimeResult("succeeded", 0, elapsed, detail=str(error), command_events=command_events)
+                return RuntimeResult("succeeded", 0, elapsed, output=output, command_events=command_events)
         except OSError as error:
             return RuntimeResult(
                 "start_failed", None, monotonic() - started_at, detail=f"Codex Runtime 無法啟動（{type(error).__name__}）。"
