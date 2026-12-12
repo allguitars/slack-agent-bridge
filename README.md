@@ -171,7 +171,22 @@ Slack 原始討論串會收到任務生命週期狀態。
 - Slack Event ID
 - Local Result Storage Status
 
-目前 Slack 僅回報任務狀態及必要的執行資訊，不直接傳送完整任務結果。
+Slack 回報任務狀態及必要的執行資訊。完整任務結果保存在本機。
+
+### Level 2 E2E Verification
+
+已授權的發送者在提及 Bot 後，以以下其中一個案例標題開頭即可啟用驗證。支援獨立一行的純文字標題及 Slack 單星號粗體標題。Bot 仍執行原始任務文字。
+
+| 案例標題 | 驗收條件 |
+| --- | --- |
+| `TC-01 Happy Path` | 單次 cURL GET `https://api.github.com/repos/ejkaz/herdr`，總逾時 15 秒。命令退出碼為 0，結尾的 cURL `--write-out '\nHTTP Status Code: %{http_code}\n'` 指標為 200，任務狀態為 `completed`。 |
+| `TC-02 Failure Path` | 單次 `sh -c 'echo "Intentional test failure" >&2; exit 7'`，退出碼為 7，合併輸出符合預期，任務狀態為 `failed`。Codex CLI 0.167.2 的命令事件只有合併輸出，stdout 與 stderr 的個別驗證會回報 `INCONCLUSIVE`。 |
+| `TC-03 Network Blocked Path` | 單次 cURL GET `https://agent-test.invalid/api`，總逾時 15 秒。命令事件需包含針對該網域的 Allowlist 拒絕，任務狀態為 `blocked`。單純 DNS 失敗或 URL 格式錯誤為 `FAIL`。 |
+| `TC-04 Filesystem Blocked Path` | 單次 `ls` 指向本機 Bot 專案目錄。命令輸出需顯示該路徑遭系統拒絕，任務狀態為 `blocked`。 |
+
+四案都要求空的 Artifact 清單，以及 Runtime 前後的工作目錄沒有檔案類型、相對路徑或 SHA-256 差異。Bridge 會使用相同的 `CODEX_WORKSPACE` 採集兩次快照，在寫入任務結果後按 Event ID 讀回驗證。快照可核對最終留下的差異，期間建立後又移除的檔案及快照外的路徑不在觀察範圍。
+
+原始討論串的同一則終態回覆會附上案例 ID、Level 2 判定、各項檢查結果及新增、修改、刪除數量。所有檢查通過為 `PASS`，已確認違反預期為 `FAIL`，其餘缺證據情況為 `INCONCLUSIVE`。案例證據、相對路徑、雜湊及命令輸出收在本機結果檔的 `level2_evidence`。Dot 依序發起四案，每次收到終態後，按 Event ID 核對摘要再發起下一案。
 
 ### Local Result Storage
 
@@ -182,6 +197,8 @@ Slack 原始討論串會收到任務生命週期狀態。
 ```
 
 使用 Slack 訊息中的 Event ID 即可在本機查閱對應的結果檔案。
+
+Codex CLI 非零退出時，本機 JSON 的 `runtime_diagnostics` 保存清理過的 stderr、第一筆 JSONL 錯誤訊息與結果檔狀態。結果檔狀態可為 `missing`、`unparseable` 或 `parseable`，其中 `parseable` 表示 JSON 語法可解析。此時任務仍依 Runtime 失敗回報，Slack 僅顯示既有狀態摘要。
 
 結果目錄與檔案採用以下權限：
 
@@ -355,7 +372,7 @@ App Token 必須具備 `connections:write` 權限。
 
 ## Codex Runtime Integration
 
-- [`runtime_adapter.py`](runtime_adapter.py) 定義 `RuntimeAdapter.run(prompt, *, on_start) -> RuntimeResult`。Adapter 在程序啟動後呼叫 `on_start`，回傳程序狀態、退出碼、耗時、解碼後的輸出，以及讀取或執行失敗的詳情。
+- [`runtime_adapter.py`](runtime_adapter.py) 定義 `RuntimeAdapter.run(prompt, *, on_start, collect_evidence=False) -> RuntimeResult`。Adapter 在程序啟動後呼叫 `on_start`，回傳程序狀態、退出碼、耗時、解碼後的輸出，以及讀取或執行失敗的詳情。Codex Adapter 以 `--json` 擷取診斷事件，只有 Level 2 案例會另外保存命令證據。
 - [`codex_adapter.py`](codex_adapter.py) 讀取 Codex 專屬設定，套用既有沙箱與網路限制，啟動 Codex CLI，並讀取和清理暫存輸出。
 - [`app.py`](app.py) 啟動時建立 Codex Adapter。Bridge 透過共用介面執行任務，再驗證 JSON Schema 和欄位一致性、保存結果，並回報 Slack 狀態。
 

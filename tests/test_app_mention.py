@@ -10,7 +10,7 @@ import pytest
 import app
 import codex_adapter
 from codex_adapter import CodexAdapter
-from runtime_adapter import RuntimeAdapter, RuntimeResult
+from runtime_adapter import RuntimeAdapter, RuntimeDiagnostics, RuntimeResult
 
 WORKSPACE = Path("/workspace")
 JARVIS_BOT_ID = "B0123456789"
@@ -64,6 +64,33 @@ def slack_mention():
 
 def notices(say):
     return [call.kwargs["text"] for call in say.call_args_list]
+
+
+def test_nonzero_runtime_diagnostics_stay_in_local_result(make_listener, slack_mention, tmp_path):
+    runtime = Mock(spec=RuntimeAdapter)
+    runtime.run.return_value = RuntimeResult(
+        "failed",
+        1,
+        2.0,
+        output=SUCCESS,
+        diagnostics=RuntimeDiagnostics("Sanitized stderr", "Sanitized JSONL error", "parseable"),
+    )
+    body, event, context, say = slack_mention
+    make_listener(runtime)(body, event, context, say)
+
+    result = json.loads((tmp_path / ".task-results" / "Ev123.json").read_text(encoding="utf-8"))
+    assert result["task"] is None
+    assert result["runtime_diagnostics"] == {
+        "stderr": "Sanitized stderr",
+        "first_jsonl_error": "Sanitized JSONL error",
+        "structured_output": "parseable",
+    }
+    accepted, terminal = notices(say)
+    assert accepted == "Task accepted"
+    assert terminal.startswith("Task failed\n")
+    assert "Task Status: unavailable" in terminal
+    assert "Sanitized" not in terminal
+    assert "parseable" not in terminal
 
 
 @pytest.mark.parametrize(
@@ -415,6 +442,7 @@ def test_main_loads_workspace_and_both_allowlists_from_dotenv(tmp_path, monkeypa
             domains={"example.com": "allow"},
         ),
         event_store=repo / "slack-events.db",
+        workspace=workspace.resolve(),
     )
     handler.assert_called_once_with(bolt, "example-app-token")
     handler.return_value.start.assert_called_once_with()

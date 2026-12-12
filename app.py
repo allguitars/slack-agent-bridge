@@ -19,7 +19,9 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk.errors import SlackClientError
 
 from codex_adapter import CodexAdapter
-from runtime_adapter import RuntimeAdapter, RuntimeResult
+from level2 import format_level2, select_case
+from runtime_adapter import RuntimeAdapter, RuntimeDiagnostics, RuntimeResult
+from workspace_evidence import capture_workspace
 
 LOGGER = logging.getLogger(__name__)
 BRIDGE_DIR = Path(__file__).resolve().parent
@@ -92,14 +94,26 @@ def format_execution(execution: ExecutionResult, event_id: str, *, saved: bool) 
     return (f"Task {status}" if task else "Task failed"), "\n".join(lines)
 
 
-def save_execution(directory: Path, event_id: str, execution: ExecutionResult) -> None:
+def save_execution(
+    directory: Path,
+    event_id: str,
+    execution: ExecutionResult,
+    *,
+    level2_evidence: dict[str, object] | None = None,
+    diagnostics: RuntimeDiagnostics | None = None,
+) -> None:
     directory.mkdir(mode=0o700, exist_ok=True)
     if directory.is_symlink() or directory.stat().st_mode & 0o077:
         raise PermissionError("Result directory must be private")
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as file:
         temporary_path = Path(file.name)
         try:
-            json.dump(asdict(execution), file, ensure_ascii=False, indent=2)
+            record = asdict(execution)
+            if level2_evidence is not None:
+                record["level2_evidence"] = level2_evidence
+            if diagnostics is not None:
+                record["runtime_diagnostics"] = asdict(diagnostics)
+            json.dump(record, file, ensure_ascii=level2_evidence is not None, indent=2)
             file.close()
             temporary_path.replace(directory / f"{event_id}.json")
         finally:
@@ -121,6 +135,8 @@ def register_listener(
     allowed_bots: dict[str, str],
     runtime: RuntimeAdapter,
     event_store: Path,
+    workspace: Path | None = None,
+    protected_directory: Path = BRIDGE_DIR,
 ) -> None:
     with closing(sqlite3.connect(event_store)) as database, database:
         database.execute("CREATE TABLE IF NOT EXISTS slack_events (event_id TEXT PRIMARY KEY)")
@@ -203,15 +219,61 @@ def register_listener(
 
         try:
             report("Task accepted")
-            runtime_result = runtime.run(prompt, on_start=lambda: report("Task started"))
+            case_id = select_case(prompt)
+            level2_evidence = None
+
+            def on_start() -> None:
+                report("Task started")
+
+            if case_id:
+
+                def snapshot(phase: str):
+                    if workspace is None:
+                        return None
+                    try:
+                        return capture_workspace(workspace)
+                    except OSError as error:
+                        LOGGER.warning(
+                            "Workspace snapshot failed event_id=%r phase=%s error=%s", event_id, phase, type(error).__name__
+                        )
+                        return None
+
+                before = snapshot("before")
+                runtime_result = runtime.run(prompt, on_start=on_start, collect_evidence=True)
+                after = snapshot("after")
+                level2_evidence = {
+                    "case_id": case_id,
+                    "event_id": event_id,
+                    "workspace": str(workspace) if workspace is not None else None,
+                    "before": before,
+                    "after": after,
+                    "command_events": (
+                        [asdict(command) for command in runtime_result.command_events]
+                        if runtime_result.command_events is not None
+                        else None
+                    ),
+                }
+            else:
+                runtime_result = runtime.run(prompt, on_start=on_start)
             execution = validate_execution(runtime_result)
+            result_directory = event_store.parent / ".task-results"
             saved = True
             try:
-                save_execution(event_store.parent / ".task-results", event_id, execution)
+                save_execution(
+                    result_directory,
+                    event_id,
+                    execution,
+                    level2_evidence=level2_evidence,
+                    diagnostics=runtime_result.diagnostics,
+                )
             except OSError as error:
                 LOGGER.error("Local result save failed event_id=%r error=%s", event_id, type(error).__name__)
                 saved = False
-            report(*format_execution(execution, event_id, saved=saved))
+            status, detail = format_execution(execution, event_id, saved=saved)
+            if case_id:
+                path = result_directory / f"{event_id}.json" if saved else None
+                detail += "\n\n" + format_level2(path, case_id, event_id, protected_directory)
+            report(status, detail)
         finally:
             running.release()
 
@@ -231,6 +293,7 @@ def main() -> None:
         allowed_bots={settings["SLACK_ALLOWED_BOT_ID"]: settings["SLACK_ALLOWED_BOT_USER_ID"]},
         runtime=runtime,
         event_store=BRIDGE_DIR / "slack-events.db",
+        workspace=runtime.workspace,
     )
     SocketModeHandler(app, os.environ.get("SLACK_APP_TOKEN") or settings["SLACK_APP_TOKEN"]).start()
 
