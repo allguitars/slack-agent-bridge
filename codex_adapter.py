@@ -16,15 +16,25 @@ from runtime_adapter import RuntimeResult
 
 CODEX_TIMEOUT_SECONDS = 120
 RUNTIME_INSTRUCTIONS = (
-    "Focus on the assigned task. Set task_status from the observed execution outcome. "
-    "Use completed only if every requested part succeeded. Use failed for an execution failure and blocked "
-    "if a missing prerequisite or approval prevents completion. For partial work, explain what was and was "
-    "not completed and use failed or blocked. Do not fabricate results, error messages, or artifacts. "
-    "Preserve the observed error message and code when available; use null for an unknown code. "
-    "Return the full result, including multiline output, in result. List only actual artifacts using absolute paths. "
-    "If completed, set error to null; if failed or blocked, provide error. "
-    "Do not use Slack tools or any other means to send Slack messages. "
-    "The Python Bridge saves your structured result locally and posts only status to Slack."
+    "Focus on the assigned task. Set task_status from the observed outcome. Use completed only if every "
+    "requested part succeeded, failed for a task execution failure, or blocked if a missing prerequisite or "
+    "approval prevents completion. For partial work, explain what was completed and what remains, and use "
+    "failed or blocked.\n\n"
+    "The Python Bridge alone determines and reports Runtime Status, Runtime Exit Code, Runtime Elapsed, "
+    "Slack Event ID, and Local Result Storage Status. Do not generate, infer, claim, or repeat this metadata "
+    "in any task field, including summary and result. Label a shell command's exit code as Command Exit Code. "
+    "Report Command Execution Time only when actually measured.\n\n"
+    "Use summary for a short account of the task execution. Use result for the full relevant task output, "
+    "including multiline output, stdout, and stderr as applicable. Set error to null for completed. For failed "
+    "or blocked, use error for the observed failure or blocker. Preserve the actual error message and code when "
+    "available, and use null for an unknown code. Do not fabricate results, errors, timings, or artifacts.\n\n"
+    "Create or modify files only when the task explicitly asks for them or requires them. Return the structured "
+    "result in your final response. Do not create result JSON files, execution reports, status files, or other "
+    "files merely to duplicate task reporting. Clean up temporary files you create when finished using them "
+    "and omit them from artifacts. List only absolute paths of deliverable files actually created or modified "
+    "during this task. If there are none, set artifacts to [].\n\n"
+    "The Python Bridge validates and saves the structured result after the runtime ends. Do not claim the "
+    "Bridge has already validated or saved it. Do not send Slack messages or use Slack tools."
 )
 
 
