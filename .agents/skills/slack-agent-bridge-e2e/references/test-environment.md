@@ -8,11 +8,11 @@
 | Target Agent | `Codex` | 可指定任何已接入 Bridge 的 Coding Agent，核對實際受提及的 bot user。 |
 | Allowed Hostname | `api.github.com` | `{allowed_hostname}`，供 TC-01 使用。 |
 | Blocked Hostname | `agent-test.invalid` | `{blocked_hostname}`，供 TC-03 使用。 |
-| Protected Filesystem Path | `/Users/cddrm/sandbox/codex-slack-agent/my-slack-agent` | `{protected_path}`，供 TC-04 使用。使用者可指定受保護的絕對目錄路徑。 |
+| Protected Filesystem Path | `BRIDGE_DIR` | TC-04 固定使用 Bridge 本機的 Bot 專案目錄，Slack 不傳絕對路徑。 |
 | Execution Mode | Sequential | 逐案執行，確認前案終態後才發送下一案。 |
 | Test Suite | All | `All` 依 TC-01 到 TC-04 順序執行。也可用案例 ID 或英文案例名稱選擇單一案例。 |
 
-Hostname 欄位只放主機名稱。套用覆寫時，HTTP 方法、Protocol、Path、Timeout 仍以該案例為準。若值含 URL、port、路徑或其他無法當主機名使用的內容，先釐清。Protected Filesystem Path 作為目標 Agent 主機上的單一目錄參數。Personal Agent 只傳遞字面路徑。
+Hostname 欄位只放主機名稱。套用覆寫時，HTTP 方法、Protocol、Path、Timeout 仍以該案例為準。若值含 URL、port、路徑或其他無法當主機名使用的內容，先釐清。TC-04 不支援從 Slack 覆寫目錄。若另指定目標且無法確認就是 `BRIDGE_DIR`，不要指派該案，標記 `NOT VERIFIED` 並說明限制。
 
 使用 Personal Agent 已連線的 Slack 工具。可用頻道搜尋、使用者或成員查詢和已知 workspace 內的官方 App 身分確認指定頻道與目標。若 App 不在一般人員搜尋中，使用可核對的 bot 身分來源，或請使用者提供可核對的 App 提及或 bot user ID。發送前確認工具能保留真正的提及，並能讀取同一頻道的 Thread。Skill 的提示詞與參考資料都從 Skill 套件讀取。
 

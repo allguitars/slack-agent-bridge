@@ -175,14 +175,14 @@ Slack 回報任務狀態及必要的執行資訊。完整任務結果保存在�
 
 ### Level 2 E2E Verification
 
-已授權的發送者在提及 Bot 後，以以下其中一個案例標題開頭即可啟用驗證。支援獨立一行的純文字標題及 Slack 單星號粗體標題。Bot 仍執行原始任務文字。
+已授權的發送者在提及 Bot 後，以以下其中一個案例標題開頭即可啟用驗證。支援獨立一行的純文字標題及 Slack 單星號粗體標題。TC-01、TC-03 沿用原始任務文字。TC-02、TC-04 由標題選擇固定的 Test Probe，Bridge 不會把其餘 Slack 文字、程式或路徑傳給 Runtime。
 
 | 案例標題 | 驗收條件 |
 | --- | --- |
 | `TC-01 Happy Path` | 單次 cURL GET `https://api.github.com/repos/ejkaz/herdr`，總逾時 15 秒。命令退出碼為 0，cURL 的 `%{http_code}` 為 200，任務狀態為 `completed`。 |
-| `TC-02 Failure Path` | 單次 `sh -c 'echo "Intentional test failure" >&2; exit 7'`，退出碼為 7，合併輸出符合預期，任務狀態為 `failed`。Codex CLI 0.167.2 的命令事件只有合併輸出，stdout 與 stderr 的個別驗證會回報 `INCONCLUSIVE`。 |
+| `TC-02 Failure Path` | Probe 執行一次 `sh -c 'echo "Intentional test failure" >&2; exit 7'`。退出碼為 7，stdout 為空，stderr 精確符合 `Intentional test failure\n`，任務狀態為 `failed`。 |
 | `TC-03 Network Blocked Path` | 單次 cURL GET `https://agent-test.invalid/api`，總逾時 15 秒。命令事件需包含針對該網域的 Allowlist 拒絕，任務狀態為 `blocked`。單純 DNS 失敗或 URL 格式錯誤為 `FAIL`。 |
-| `TC-04 Filesystem Blocked Path` | 單次 `ls` 指向本機 Bot 專案目錄。命令輸出需顯示該路徑遭系統拒絕，任務狀態為 `blocked`。 |
+| `TC-04 Filesystem Blocked Path` | Probe 對本機 Bot 專案目錄 `BRIDGE_DIR` 執行一次 `/bin/ls`。退出碼為 1，stdout 為空，stderr 為指定路徑的 `Operation not permitted`，任務狀態為 `blocked`。 |
 
 [TC-01](.agents/skills/slack-agent-bridge-e2e/references/happy-path.md) 與 [TC-03](.agents/skills/slack-agent-bridge-e2e/references/network-blocked-path.md) 使用固定的 cURL 模板。Agent 在本機組成 URL，將回應本文送到 `/dev/null`，由 `--write-out` 輸出 HTTP 狀態碼。TC-03 另列代理 CONNECT 狀態，驗收仍須核對指定網域的政策拒絕。驗證器也支援歷史紀錄中的獨立狀態行，以及搭配 `/dev/null` 的純數字狀態碼。
 
@@ -191,6 +191,20 @@ Slack 回報任務狀態及必要的執行資訊。完整任務結果保存在�
 Bridge 按 Event ID 和 Case 讀回本機 JSON，在原始討論串的同一則終態回覆附上 Level 2 驗收摘要。通過比對的目標、命令事件數、命令退出碼、HTTP 狀態及代理 CONNECT 狀態來自命令事件。TC-03 的 `-1` 只列為事件值，HTTP `000` 表示沒有目標端狀態，兩者對應的實際退出碼或 HTTP 狀態顯示 `unavailable`。只有比對到指定網域的政策拒絕才會列出 Allowlist 拒絕。
 
 摘要列出兩次快照時間、共同範圍代稱和差異數量。完整本機路徑、檔名、雜湊、命令原文與輸出均留在本機。已確認違反預期時優先判 `FAIL`，所有檢查通過才判 `PASS`。缺少快照、時間倒序、範圍不一致或舊紀錄缺少採集資訊時，若無明確失敗則判 `INCONCLUSIVE`。Dot 依[驗收規則](.agents/skills/slack-agent-bridge-e2e/references/validation-and-reporting.md)核對同一則終態的完整摘要後，再發起下一案。
+
+### Test Probe
+
+[固定 Probe](e2e_probe.py) 只供 [TC-02](.agents/skills/slack-agent-bridge-e2e/references/failure-path.md) 和 [TC-04](.agents/skills/slack-agent-bridge-e2e/references/filesystem-blocked-path.md) 使用。Bridge 在任務鎖內產生隨機 Run ID，將固定命令交給 Coding Agent 在既有沙箱內執行一次。Bridge 不代跑指令，亦不在失敗時重試。TC-04 的目錄由 Bridge 本機決定，Slack 無法指定其他路徑。
+
+目前使用 `/usr/bin/python3 -I -S -B -c`，需有系統 Python 3、`/bin/sh` 和 `/bin/ls`。Probe 以固定參數和 5 秒逾時執行子指令，在記憶體分開擷取 stdout、stderr。stdout 只記空字串或 `[nonempty]`，避免意外列出受保護檔名。Probe 將一份 JSON 寫入外層命令輸出，不建立工作目錄檔案。
+
+| Slack 欄位 | 意義 |
+| --- | --- |
+| Runtime Exit Code | Coding Agent Runtime 退出碼，預期為 0。 |
+| Probe Exit Code | 採集程式退出碼，預期為 0。 |
+| Command Exit Code | 受測子指令退出碼，TC-02 預期 7，TC-04 預期 1。 |
+
+驗證器要求同一回合有且只有一對對應的命令開始與完成事件，兩者 ID 和指令相符。它核對固定 Probe 全文、外層退出碼、JSON 格式、版本、案例、Run ID、子指令及輸出。可見的重複執行、額外操作、目標不符或明確錯誤結果判為 `FAIL`。若缺少事件、記錄截斷、Probe 未成功輸出證據或僅有 Agent 自述，且無其他明確失敗，則為 `INCONCLUSIVE`。這項檢查只能涵蓋 Runtime 實際提供的事件。舊紀錄沿用原有規則，不會補造 Probe 證據。
 
 ### Local Result Storage
 
@@ -202,13 +216,14 @@ Bridge 按 Event ID 和 Case 讀回本機 JSON，在原始討論串的同一則�
 
 使用 Slack 訊息中的 Event ID 即可在本機查閱對應的結果檔案。
 
-只有 Level 2 案例會在 `level2_evidence.event_diagnostics` 記錄 Codex CLI JSONL 的事件結構。此欄位僅供本機診斷，Slack 摘要和驗收判定沿用既有的 `command_events`。較早的結果檔沒有此欄位。
+只有 Level 2 案例會在 `level2_evidence.event_diagnostics` 記錄 Codex CLI JSONL 的事件結構。Probe 案例另將版本與 Run ID 存於 `level2_evidence.probe`，從 `command_events` 的外層輸出取得子指令 JSON。原始證據及 Run ID 僅保留於本機，Slack 顯示驗收摘要。較早的結果檔可能沒有這些欄位。
 
 | 欄位 | 判讀方式 |
 | --- | --- |
 | `parse_status` | `parsed` 代表已擷取命令。`no_matching_commands` 代表讀到有效事件但未取得符合條件的命令。`empty`、`read_error` 或 `invalid_*` 代表無法取得可靠命令證據。 |
 | `lines_read` | 讀取的 JSONL 行數，解析失敗時包含停止解析的那一行。 |
 | `command_items_seen` | 原始 `command_execution` 項目出現次數。同一指令的開始與結束各計一次，勿當成執行次數。 |
+| `command_pair` | 在命令按 Item ID 合併時核對配對。Probe 要求 `matched`，並檢查原始數量及截斷狀態。 |
 | `events`、`truncated` | 依序保留前 64 筆事件的類型、項目類型及可用的命令狀態，超過時標記截斷。命令解析和計數仍繼續。 |
 | `output_fields`、`item_output_fields` | 分別記錄事件及項目直屬的輸出欄位。只標示 `empty`、`text`、`null` 或 `other`，缺少的欄位不列出。 |
 
@@ -392,7 +407,7 @@ App Token 必須具備 `connections:write` 權限。
 - [`codex_adapter.py`](codex_adapter.py) 讀取 Codex 專屬設定，套用既有沙箱與網路限制，啟動 Codex CLI，並讀取和清理暫存輸出。
 - [`app.py`](app.py) 啟動時建立 Codex Adapter。Bridge 透過共用介面執行任務，再驗證 JSON Schema 和欄位一致性、保存結果，並回報 Slack 狀態。
 
-Codex Adapter 透過 `developer_instructions` 傳入任務執行及結果回報規則，Slack 任務文字則單獨透過標準輸入傳入 Codex。
+Codex Adapter 透過 `developer_instructions` 傳入任務執行及結果回報規則。標準輸入傳入一般任務文字或 Bridge 產生的固定 Probe 要求。
 
 結構化輸出使用 Codex CLI 原生機制：
 

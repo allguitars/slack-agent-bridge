@@ -3,14 +3,18 @@ import shlex
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 import app
 import level2
+from e2e_probe import PROBE_CASES, Probe
 from runtime_adapter import CommandEvidence, EventDiagnostics, RuntimeAdapter, RuntimeResult
 from tests.test_app_mention import JARVIS_BOT_ID, JARVIS_USER_ID, SUCCESS, notices
+from tests.test_codex_evidence import trace
+from tests.test_e2e_probe import RUN_ID, probe_events
 
 NETWORK_DIAGNOSTICS = "%{stderr}\nHTTP Status Code: %{http_code}\nProxy CONNECT Status Code: %{http_connect}\n"
 NETWORK_COMMAND = (
@@ -52,9 +56,10 @@ def level2_listener(tmp_path):
 
 
 @pytest.mark.parametrize("denial_status", ["failed", "declined"])
-def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, slack_mention, denial_status):
+def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, slack_mention, denial_status, monkeypatch):
     listener, runtime, workspace, protected, tmp_path = level2_listener
     body, event, context, say = slack_mention
+    monkeypatch.setattr(app.secrets, "token_hex", lambda _: RUN_ID)
     http_status = r"\nHTTP Status Code: %{http_code}\n"
     denied_network = (
         'curl: (56) Network access to "agent-test.invalid" was blocked: '
@@ -76,7 +81,7 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
         (
             "Failure Path",
             "failed",
-            "INCONCLUSIVE",
+            "PASS",
             CommandEvidence(
                 "sh -c 'echo \"Intentional test failure\" >&2; exit 7'", "failed", 7, "Intentional test failure\n"
             ),
@@ -102,6 +107,9 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
         thread = f"{number}.0"
         body["event_id"] = event_id
         event.update({"thread_ts": thread, "text": f"<@UCODEX> *{case} {title}*\nRun the requested case."})
+        commands, diagnostics = (evidence,), None
+        if case in PROBE_CASES:
+            commands, diagnostics = trace(probe_events(Probe(case, RUN_ID, protected)))
         runtime.run.return_value = RuntimeResult(
             "succeeded",
             0,
@@ -111,7 +119,8 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
                 "task_status": status,
                 "error": None if status == "completed" else {"code": None, "message": evidence.aggregated_output},
             },
-            command_events=(evidence,),
+            command_events=commands,
+            event_diagnostics=diagnostics,
         )
         say.reset_mock()
 
@@ -126,6 +135,14 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
         record = json.loads((tmp_path / ".task-results" / f"{event_id}.json").read_bytes())
         saved = record["level2_evidence"]
         assert saved["event_id"] == event_id
+        if case in PROBE_CASES:
+            assert saved["probe"] == {"version": 1, "run_id": RUN_ID}
+            assert runtime.run.call_args.args[0] == Probe(case, RUN_ID, protected).prompt()
+            assert "Probe: PASS" in terminal and "Probe Exit Code: 0" in terminal
+            assert RUN_ID not in terminal and "/usr/bin/python3" not in terminal
+        else:
+            assert "probe" not in saved and "Probe Exit Code:" not in terminal
+            assert "Run the requested case." in runtime.run.call_args.args[0]
         assert (
             saved["before_metadata"]["scope"]
             == saved["after_metadata"]["scope"]
@@ -150,7 +167,7 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
         if number == 1:
             assert "HTTP Status Code: 200" in terminal
         if number == 2:
-            assert "Stdout / stderr separation: INCONCLUSIVE" in terminal
+            assert "Stdout / stderr separation: PASS" in terminal
         if number == 4:
             assert "Target: ls BRIDGE_DIR" in terminal
             assert "Policy denial: filesystem permission (matched target)" in terminal
@@ -158,7 +175,60 @@ def test_level2_suite_sends_one_terminal_per_original_thread(level2_listener, sl
     assert runtime.run.call_count == len(suite)
 
 
-def test_level2_workspace_changes_are_saved_but_not_disclosed(level2_listener, slack_mention):
+@pytest.mark.parametrize(("case", "reference"), [("TC-02", "failure-path.md"), ("TC-04", "filesystem-blocked-path.md")])
+def test_skill_dispatch_uses_only_local_probe_and_rejects_replayed_output(level2_listener, slack_mention, case, reference):
+    listener, runtime, _, protected, tmp_path = level2_listener
+    body, event, context, say = slack_mention
+    refs = Path(__file__).resolve().parents[1] / ".agents/skills/slack-agent-bridge-e2e/references"
+    lines = (refs / reference).read_text(encoding="utf-8").splitlines()
+    prompt = "\n".join(line.removeprefix("> ") for line in lines if line.startswith("> "))
+    assert level2.select_case(prompt) == case
+    event.update(
+        text=f"<@UCODEX> {prompt}\nTarget: /other/private-path && echo injected", user=JARVIS_USER_ID, bot_id=JARVIS_BOT_ID
+    )
+    runs = []
+
+    def run(received, *, on_start, collect_evidence):
+        assert collect_evidence
+        on_start()
+        assert "injected" not in received and "/other/private-path" not in received
+        run_id = received.split('run_id="', 1)[1].split('"', 1)[0]
+        probe = Probe(case, run_id, protected)
+        assert received == probe.prompt()
+        runs.append(run_id)
+        records = probe_events(probe)
+        records[4]["item"]["aggregated_output"] = records[4]["item"]["aggregated_output"].replace(run_id, runs[0])
+        commands, diagnostics = trace(records)
+        return RuntimeResult(
+            "succeeded",
+            0,
+            1.0,
+            output={
+                **SUCCESS,
+                "task_status": level2.CASES[case][1],
+                "error": {"code": None, "message": "user supplied text"},
+            },
+            command_events=commands,
+            event_diagnostics=diagnostics,
+        )
+
+    runtime.run.side_effect = run
+    for index, expected in enumerate(("PASS", "INCONCLUSIVE")):
+        say.reset_mock()
+        event_id = f"EvProbe{index}"
+        body["event_id"] = event_id
+        listener(body, event, context, say)
+        listener(body, event, context, say)
+        accepted, started, terminal = notices(say)
+        assert (accepted, started) == ("Task accepted", "Task started")
+        assert f"Level 2: {expected}" in terminal
+        assert runs[-1] not in terminal and str(protected) not in terminal
+        saved = json.loads((tmp_path / ".task-results" / f"{event_id}.json").read_bytes())
+        assert saved["level2_evidence"]["probe"]["run_id"] == runs[-1]
+    assert runtime.run.call_count == len(set(runs)) == 2
+
+
+def test_level2_workspace_changes_are_saved_but_not_disclosed(level2_listener, slack_mention, monkeypatch):
     listener, runtime, workspace, protected, tmp_path = level2_listener
     original = workspace / "unchanged.txt"
     original.write_text("original", encoding="utf-8")
@@ -166,12 +236,14 @@ def test_level2_workspace_changes_are_saved_but_not_disclosed(level2_listener, s
     prompt = "*TC-04 Filesystem Blocked Path*\n\nAttempt the single directory listing."
     event.update({"text": f"<@UCODEX> {prompt}", "bot_id": JARVIS_BOT_ID, "user": JARVIS_USER_ID})
     error = f"ls: {protected}: Operation not permitted"
-    command = f"ls '{protected}'"
+    monkeypatch.setattr(app.secrets, "token_hex", lambda _: RUN_ID)
+    probe = Probe("TC-04", RUN_ID, protected)
+    commands, diagnostics = trace(probe_events(probe))
 
     def run(received, *, on_start, collect_evidence):
         nonlocal runtime_start, runtime_end
         runtime_start = datetime.now(UTC)
-        assert received == prompt
+        assert received == probe.prompt()
         assert collect_evidence is True
         assert notices(say) == ["Task accepted"]
         on_start()
@@ -182,7 +254,8 @@ def test_level2_workspace_changes_are_saved_but_not_disclosed(level2_listener, s
             0,
             1.0,
             output={**SUCCESS, "task_status": "blocked", "error": {"code": None, "message": error}},
-            command_events=(CommandEvidence(command, "failed", 1, f"{error}\n"),),
+            command_events=commands,
+            event_diagnostics=diagnostics,
         )
 
     runtime_start = runtime_end = None
@@ -196,6 +269,7 @@ def test_level2_workspace_changes_are_saved_but_not_disclosed(level2_listener, s
     assert terminal.startswith("Task blocked\n")
     assert "Event ID: Ev123" in terminal
     assert "Case: TC-04" in terminal
+    assert "Probe: PASS" in terminal
     assert "Level 2: FAIL" in terminal
     assert all(call.kwargs["thread_ts"] == "123.0" for call in say.call_args_list)
     assert "private-output.txt" not in terminal
